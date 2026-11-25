@@ -1096,6 +1096,56 @@ mod tests {
         assert!(super::pipe::create(&name, true).is_err());
     }
 
+    #[tokio::test]
+    async fn control_pipe_rejects_a_client_restricted_to_everyone() {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE};
+        use windows::Win32::Security::{
+            CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, ImpersonateLoggedOnUser, PSID,
+            RevertToSelf, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, TOKEN_DUPLICATE, TOKEN_QUERY, WinWorldSid,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        let name = format!(r"\\.\pipe\oneup-sys-restricted-test-{}", std::process::id());
+        let _pipe = super::pipe::create(&name, true).unwrap();
+        let mut token = HANDLE::default();
+        // SAFETY: the current process pseudo-handle and the token output are valid.
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &mut token) }.unwrap();
+        // SAFETY: the successful call returned an owned token handle.
+        let token = unsafe { OwnedHandle::from_raw_handle(token.0) };
+
+        // Windows checks restricting SIDs in addition to the user's enabled SIDs.
+        // An allow entry for Everyone would let this client through.
+        let mut world = [0u32; (SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<u32>())];
+        let mut len = size_of_val(&world) as u32;
+        let sid = PSID(world.as_mut_ptr().cast());
+        // SAFETY: `world` is an aligned buffer of at least SECURITY_MAX_SID_SIZE bytes.
+        unsafe { CreateWellKnownSid(WinWorldSid, None, Some(sid), &mut len) }.unwrap();
+        let mut restricted = HANDLE::default();
+        // SAFETY: the token, SID and output are valid for the call.
+        unsafe {
+            CreateRestrictedToken(
+                HANDLE(token.as_raw_handle()),
+                DISABLE_MAX_PRIVILEGE,
+                None,
+                None,
+                Some(&[SID_AND_ATTRIBUTES { Sid: sid, Attributes: 0 }]),
+                &mut restricted,
+            )
+        }
+        .unwrap();
+        // SAFETY: the successful call returned an owned token handle.
+        let restricted = unsafe { OwnedHandle::from_raw_handle(restricted.0) };
+
+        // SAFETY: the token belongs to this process and the test reverts on this thread immediately after open.
+        unsafe { ImpersonateLoggedOnUser(HANDLE(restricted.as_raw_handle())) }.unwrap();
+        let denied = std::fs::OpenOptions::new().read(true).write(true).open(&name);
+        // SAFETY: the current thread is impersonating the restricted token, with no intervening await.
+        unsafe { RevertToSelf() }.unwrap();
+        assert_eq!(denied.unwrap_err().raw_os_error(), Some(ERROR_ACCESS_DENIED.0 as i32));
+        assert!(std::fs::OpenOptions::new().read(true).write(true).open(&name).is_ok());
+    }
+
     #[test]
     fn the_current_user_has_a_sid() {
         let sid = super::pipe::current_user_sid().unwrap();
