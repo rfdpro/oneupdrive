@@ -10,6 +10,7 @@ use crate::model::{DriveItem, ITEM_SELECT, Page};
 use crate::{Aimd, Auth, Error, Result};
 
 mod discovery;
+pub use discovery::OrganizationalOfficeItem;
 
 pub const GRAPH: &str = "https://graph.microsoft.com/v1.0";
 /// What OneUpDrive's HTTP clients call themselves.
@@ -1579,7 +1580,7 @@ fn header_u64(h: &reqwest::header::HeaderMap, name: &str) -> Option<u64> {
     h.get(name)?.to_str().ok()?.trim().parse().ok()
 }
 
-fn claims_challenge(headers: &reqwest::header::HeaderMap) -> bool {
+pub(crate) fn claims_challenge(headers: &reqwest::header::HeaderMap) -> bool {
     headers.get_all(reqwest::header::WWW_AUTHENTICATE).iter().any(|value| {
         let Some((scheme, params)) = value.to_str().ok().and_then(|value| value.split_once(' ')) else {
             return false;

@@ -82,7 +82,11 @@ Hints only change a unit's **kind** (List vs Delta), never *what* ends up in the
 
 ## Organizational inventory checks
 
-The developer command `oneup org-check` uses a public client with an explicit Entra tenant authority. It holds the credentials and a bounded preview inventory in memory. It reads work or school drive metadata and SharePoint site, library, folder and drive-root delta pages. Graph requests validate the origin and scope of continuation links, and the diagnostic keeps those links out of its output.
+The developer command `oneup org-check` uses a public client with an explicit Entra tenant authority. It reads work or school drive metadata and SharePoint site, library, folder and drive-root delta pages. Graph requests validate continuation origins and collections. The preview inventory stays in memory.
+
+A named lab profile stores a DPAPI-encrypted credential envelope in a separate directory under the Windows Local AppData known folder. Profile directories must be outside Cloud Files and marked OneUpDrive sync roots. The tenant, user object ID, client ID and delegated scopes must match on open. An exclusive file lock covers the profile's lifetime. Entra creates and refreshes tokens through the tenant's authority, and the command checks the Graph `/me` object ID before accepting each grant. The default mode keeps credentials in memory.
+
+The Office metadata check addresses a single file by its drive and item IDs. It checks the tenant and Graph's site address, then reports which direct document addresses passed validation. The output gives availability and the Office handler.
 
 `oneup_remote::organization` validates an entire delta page before ingesting live items. Ambiguous removals and incomplete entries block the page. The preview can observe a completed feed, while sync planning and effects use the product's existing Personal mirror. [Data safety](data-safety.md)
 

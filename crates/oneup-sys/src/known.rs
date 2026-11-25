@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
-    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_StartMenu, FOLDERID_UserPinned,
-    FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_LocalAppData, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_StartMenu,
+    FOLDERID_UserPinned, FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
 };
 use windows::core::GUID;
 
@@ -59,6 +59,11 @@ impl Known {
 /// The user's Start menu (`%APPDATA%\Microsoft\Windows\Start Menu`).
 pub fn start_menu() -> crate::Result<PathBuf> {
     known_path(&FOLDERID_StartMenu)
+}
+
+/// The current user's local application data directory as configured by Windows.
+pub fn local_app_data() -> crate::Result<PathBuf> {
+    known_path(&FOLDERID_LocalAppData)
 }
 
 /// The shortcuts pinned to the taskbar (and the Start menu's pins of

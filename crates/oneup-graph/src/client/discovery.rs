@@ -7,6 +7,9 @@ use super::{Graph, PAGE_SIZE, Req, encode_segment};
 use crate::model::{CollectionPage, Drive, DriveItem, ITEM_SELECT, Page, Site};
 use crate::{Error, Result};
 
+mod office;
+pub use office::OrganizationalOfficeItem;
+
 const DRIVE_SELECT: &str = "id,driveType,name,webUrl,owner";
 const CHILD_SELECT: &str = "id,name,size,folder";
 const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -230,6 +233,184 @@ mod tests {
             }
         });
         (Graph::for_tests(&base, 1).await, server)
+    }
+
+    const OFFICE_REQUEST: &str = concat!(
+        "/drives/b%21abc/items/file%2Fid?$select=",
+        "id,name,parentReference,file,folder,package,deleted,remoteItem,malware,sharepointIds,webDavUrl,webUrl"
+    );
+    const TENANT: &str = "6b7dfab0-aa6b-4ef7-ae87-7fdc000aab12";
+    const DOCUMENT: &str = "https://contoso.sharepoint.com/sites/Research/Shared%20Documents/Research%20%26%20Dev.docx";
+
+    async fn set_office_tenant(graph: &mut Graph) {
+        let auth = crate::Auth::new_with_authority(
+            "x".into(),
+            crate::auth::READ_ONLY_SCOPE,
+            Box::new(crate::auth::EphemeralTokenStore::default()),
+            crate::auth::AuthAuthority::Tenant(TENANT.parse().unwrap()),
+        )
+        .unwrap();
+        auth.set_access_for_tests("t").await;
+        graph.auth = std::sync::Arc::new(auth);
+    }
+
+    fn office_file() -> serde_json::Value {
+        json!({
+            "id": "file/id",
+            "name": "Research & Dev.docx",
+            "parentReference": {"driveId": "b!abc", "driveType": "documentLibrary"},
+            "sharepointIds": {"tenantId": TENANT, "siteUrl": "https://contoso.sharepoint.com/sites/Research/"},
+            "file": {},
+            "webDavUrl": DOCUMENT,
+            "webUrl": DOCUMENT,
+            "@microsoft.graph.downloadUrl": "https://contoso.sharepoint.com/download?token=preauthenticated"
+        })
+    }
+
+    #[tokio::test]
+    async fn office_lookup_uses_only_an_explicit_item_in_the_signed_in_tenant() {
+        let (mut graph, server) = fixture(|_| {
+            let mut business = office_file();
+            let site = "https://contoso-my.sharepoint.com/personal/lab_user";
+            business["parentReference"]["driveType"] = json!("business");
+            business["sharepointIds"]["siteUrl"] = json!(site);
+            business["webDavUrl"] = json!(format!("{site}/Documents/Research%20%26%20Dev.docx"));
+            business["webUrl"] = json!(null);
+            vec![Reply::json(OFFICE_REQUEST, office_file()), Reply::json(OFFICE_REQUEST, business)]
+        })
+        .await;
+        assert!(matches!(graph.organizational_office_item("b!abc", "file/id").await, Err(Error::Invalid(_))));
+        set_office_tenant(&mut graph).await;
+        assert!(matches!(graph.organizational_office_item("b!abc", "..").await, Err(Error::Invalid(_))));
+        let library = graph.organizational_office_item("b!abc", "file/id").await.unwrap();
+        assert_eq!(library.name(), "Research & Dev.docx");
+        assert_eq!(library.web_dav_url().unwrap().as_str(), DOCUMENT);
+        assert_eq!(library.web_url().unwrap().as_str(), DOCUMENT);
+        assert_eq!(format!("{library:?}"), "OrganizationalOfficeItem { .. }");
+        let business = graph.organizational_office_item("b!abc", "file/id").await.unwrap();
+        assert_eq!(business.web_dav_url().unwrap().host_str(), Some("contoso-my.sharepoint.com"));
+        assert!(business.web_url().is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn office_lookup_refuses_wrong_bindings_and_non_direct_files() {
+        let changes = [
+            ("/id", json!("different-item")),
+            ("/parentReference/driveId", json!("different-drive")),
+            ("/parentReference/driveId", json!(null)),
+            ("/parentReference/driveType", json!("personal")),
+            ("/sharepointIds/tenantId", json!("9e1d563f-3cfa-4c8c-9bc8-dce064d26a5a")),
+            ("/sharepointIds", json!(null)),
+            ("/file", json!(null)),
+        ];
+        let facets = ["folder", "package", "deleted", "remoteItem", "malware"];
+        let count = changes.len() + facets.len();
+        let (mut graph, server) = fixture(|_| {
+            let mut replies = Vec::new();
+            for (pointer, value) in changes {
+                let mut item = office_file();
+                *item.pointer_mut(pointer).unwrap() = value;
+                replies.push(Reply::json(OFFICE_REQUEST, item));
+            }
+            for facet in facets {
+                let mut item = office_file();
+                item[facet] = json!({});
+                replies.push(Reply::json(OFFICE_REQUEST, item));
+            }
+            replies
+        })
+        .await;
+        set_office_tenant(&mut graph).await;
+        for _ in 0..count {
+            assert!(matches!(graph.organizational_office_item("b!abc", "file/id").await, Err(Error::Invalid(_))));
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn office_lookup_omits_unverified_addresses_without_using_download_url() {
+        let wrong_urls = [
+            DOCUMENT.replace("https://", "http://"),
+            DOCUMENT.replace("https://", "https://someone@"),
+            DOCUMENT.replace(".sharepoint.com", ".sharepoint.com:8443"),
+            DOCUMENT.replace(".sharepoint.com", ".sharepoint.com.example.test"),
+            DOCUMENT.replace("contoso", "different-tenant"),
+            DOCUMENT.replace("/sites/Research/", "/sites/ResearchCopy/"),
+            DOCUMENT.replace("/sites/Research/", "/:w:/r/sites/Research/"),
+            DOCUMENT.replace("Shared%20Documents", "_layouts"),
+            DOCUMENT.replace("Shared%20Documents", "Arguments%7Cofe%7Cu%7C"),
+            DOCUMENT.replace("Shared%20Documents", "Encoded%2Fslash"),
+            DOCUMENT.replace("Research%20%26%20Dev.docx", "Wrong.docx"),
+            format!("{DOCUMENT}?token=secret"),
+            format!("{DOCUMENT}#fragment"),
+            format!("{DOCUMENT}|ofe|u|https://example.test"),
+        ];
+        let count = wrong_urls.len();
+        let (mut graph, server) = fixture(|_| {
+            wrong_urls
+                .into_iter()
+                .map(|url| {
+                    let mut item = office_file();
+                    item["webDavUrl"] = json!(url);
+                    item["webUrl"] = json!(url);
+                    Reply::json(OFFICE_REQUEST, item)
+                })
+                .collect()
+        })
+        .await;
+        set_office_tenant(&mut graph).await;
+        for _ in 0..count {
+            let item = graph.organizational_office_item("b!abc", "file/id").await.unwrap();
+            assert!(item.web_dav_url().is_none());
+            assert!(item.web_url().is_none());
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn office_lookup_does_not_follow_redirects_or_echo_private_errors() {
+        let (other_origin, other_requests) =
+            super::super::tests::serve_capture(vec![super::super::tests::answer("200 OK", "{}")]).await;
+        let (mut graph, server) = fixture(|_| {
+            let mut malformed = office_file();
+            malformed["parentReference"]["driveId"] = json!({"should-not-appear": "sensitive"});
+            vec![
+                Reply {
+                    status: "302 Found",
+                    headers: format!("Location: {other_origin}/redirect?secret-redirect\r\n"),
+                    ..Reply::json(OFFICE_REQUEST, json!({"secret-redirect": true}))
+                },
+                Reply {
+                    status: "403 Forbidden",
+                    ..Reply::json(OFFICE_REQUEST, json!({"error": {"message": "secret-denial"}}))
+                },
+                Reply::json(OFFICE_REQUEST, malformed),
+                Reply {
+                    status: "401 Unauthorized",
+                    headers: "WWW-Authenticate: Bearer error=\"insufficient_claims\", claims=\"secret-claims\"\r\n"
+                        .into(),
+                    ..Reply::json(OFFICE_REQUEST, json!({"error": {"message": "secret-claims"}}))
+                },
+            ]
+        })
+        .await;
+        set_office_tenant(&mut graph).await;
+        for (status, detail) in [(302, "secret-redirect"), (403, "secret-denial")] {
+            let error = graph.organizational_office_item("b!abc", "file/id").await.unwrap_err();
+            assert_eq!(error.status(), Some(status));
+            let diagnostic = format!("{error} {error:?}");
+            assert!(!diagnostic.contains(detail));
+            assert!(!diagnostic.contains("b!abc"));
+            assert!(!diagnostic.contains("file/id"));
+        }
+        let error = graph.organizational_office_item("b!abc", "file/id").await.unwrap_err();
+        assert!(matches!(error, Error::Invalid("invalid Graph Office file metadata")));
+        let error = graph.organizational_office_item("b!abc", "file/id").await.unwrap_err();
+        assert!(matches!(error, Error::ClaimsChallenge));
+        assert!(!format!("{error} {error:?}").contains("secret-claims"));
+        assert!(other_requests.lock().unwrap().is_empty());
+        server.await.unwrap();
     }
 
     #[tokio::test]

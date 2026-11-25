@@ -1,11 +1,11 @@
-//! Read-only qualification of organizational Graph access with ephemeral credentials.
+//! Read-only qualification of organizational Graph access for a lab account.
 
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use oneup_graph::auth::{AuthAuthority, EphemeralTokenStore, TenantId};
+use oneup_graph::auth::{AuthAuthority, EphemeralTokenStore, OrganizationalUserId, TenantId};
 use oneup_graph::model::{CollectionPage, DriveKind};
-use oneup_graph::{Aimd, Auth, Graph};
+use oneup_graph::{Aimd, Auth, Graph, TokenStore};
 use serde_json::{Value, json};
 
 #[derive(clap::Args)]
@@ -13,6 +13,18 @@ pub struct Args {
     /// Directory (tenant) ID of the test organization
     #[arg(long)]
     tenant: TenantId,
+    /// Object ID of the dedicated test user in this tenant
+    #[arg(long)]
+    user: Option<OrganizationalUserId>,
+    /// Isolated lab credential profile to resume
+    #[arg(long, requires = "user", value_parser = profile_name)]
+    profile: Option<String>,
+    /// Sign in to create or renew this lab profile
+    #[arg(long, requires = "profile", conflicts_with = "forget")]
+    sign_in: bool,
+    /// Clear this lab profile's credentials for the selected check
+    #[arg(long, requires = "profile")]
+    forget: bool,
     /// Maximum pages to read for this check
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=10))]
     pages: u8,
@@ -41,6 +53,8 @@ enum Check {
     },
     /// Check an initial drive-root inventory in memory
     Delta { drive_id: String },
+    /// Check cloud metadata for opening an Office file
+    Office { drive_id: String, item_id: String },
 }
 
 impl Check {
@@ -48,7 +62,7 @@ impl Check {
         match self {
             Self::Drive => oneup_graph::auth::READ_ONLY_SCOPE,
             Self::Sites { .. } | Self::Libraries { .. } => "Sites.Read.All offline_access",
-            Self::Folder { .. } | Self::Delta { .. } => "Files.Read.All offline_access",
+            Self::Folder { .. } | Self::Delta { .. } | Self::Office { .. } => "Files.Read.All offline_access",
         }
     }
 }
@@ -56,14 +70,54 @@ impl Check {
 pub async fn run(client_id: Option<&str>, args: &Args) -> Result<()> {
     let client_id = client_id
         .filter(|id| !id.trim().is_empty())
-        .context("set ONEUP_CLIENT_ID or pass --client-id for the test app registration")?;
+        .context("set ONEUP_CLIENT_ID or pass --client-id for the test app registration")?
+        .to_ascii_lowercase();
+    let mut scope = args.check.scope().to_owned();
+    if args.user.is_some() {
+        scope.push_str(" User.Read");
+    }
+    let store: Box<dyn TokenStore> = match &args.profile {
+        Some(profile) => {
+            let user = args.user.as_ref().context("pass --user for this lab profile")?;
+            let namespace = oneup_sys::known::local_app_data()?.join("OneUpDriveOrgQualification");
+            Box::new(oneup_app::org_profile::OrgProfileStore::open(
+                &namespace,
+                profile,
+                &args.tenant,
+                &user.to_string(),
+                &client_id,
+                &scope,
+                args.sign_in,
+            )?)
+        }
+        None => Box::new(EphemeralTokenStore::default()),
+    };
+    if args.forget {
+        store.clear().context("Clearing the lab profile")?;
+        println!("Profile cleared.");
+        return Ok(());
+    }
     let http = oneup_app::setup::http()?;
-    let auth = Arc::new(Auth::new_with_authority(
-        client_id.to_owned(),
-        args.check.scope(),
-        Box::new(EphemeralTokenStore::default()),
-        AuthAuthority::Tenant(args.tenant.clone()),
-    )?);
+    let auth = match &args.user {
+        Some(user) => Auth::new_for_organizational_user(client_id, &scope, store, args.tenant.clone(), user.clone()),
+        None => Auth::new_with_authority(client_id, &scope, store, AuthAuthority::Tenant(args.tenant.clone())),
+    }?;
+    if args.profile.is_none() || args.sign_in {
+        sign_in(&auth).await?;
+    }
+    let graph = Graph::new(http, Arc::new(auth), Aimd::new(1, 1));
+    let mut output = std::io::stdout().lock();
+    check(&graph, &args.check, args.pages, &mut output).await
+}
+
+fn profile_name(value: &str) -> Result<String, &'static str> {
+    if value.is_empty() || value.len() > 40 || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err("use 1 to 40 letters, digits, or hyphens for the lab profile name");
+    }
+    Ok(value.to_ascii_lowercase())
+}
+
+async fn sign_in(auth: &Auth) -> Result<()> {
     eprintln!("In the browser, sign in with the dedicated work or school test account.");
     let (failed_to_open, failed) = tokio::sync::oneshot::channel();
     let launch = |url: &str| {
@@ -75,9 +129,7 @@ pub async fn run(client_id: Option<&str>, args: &Args) -> Result<()> {
         signed_in = auth.sign_in_with_browser(true, launch) => signed_in.map_err(safe_error)?,
         Ok(e) = failed => return Err(e).context("opening the browser"),
     }
-    let graph = Graph::new(http, auth, Aimd::new(1, 1));
-    let mut output = std::io::stdout().lock();
-    check(&graph, &args.check, args.pages, &mut output).await
+    Ok(())
 }
 
 async fn check(graph: &Graph, check: &Check, pages: u8, output: &mut impl std::io::Write) -> Result<()> {
@@ -177,6 +229,20 @@ async fn check(graph: &Graph, check: &Check, pages: u8, output: &mut impl std::i
                 }
             }
         }
+        Check::Office { drive_id, item_id } => {
+            let item = graph.organizational_office_item(drive_id, item_id).await.map_err(safe_error)?;
+            let handler =
+                oneup_app::item::office_scheme(item.name()).context("choose a Word, Excel or PowerPoint file")?;
+            writeln!(
+                output,
+                "{}",
+                json!({
+                    "handler": handler,
+                    "has_webdav_address": item.web_dav_url().is_some(),
+                    "has_browser_address": item.web_url().is_some(),
+                })
+            )?;
+        }
     }
     Ok(())
 }
@@ -218,6 +284,7 @@ fn safe_error(e: oneup_graph::Error) -> anyhow::Error {
         Error::Invalid(message) => anyhow::anyhow!("{message}"),
         Error::Auth(_) | Error::NotSignedIn => anyhow::anyhow!("Microsoft 365 sign-in was not completed"),
         Error::Json(_) => anyhow::anyhow!("Microsoft returned an unexpected response"),
+        Error::Io(_) | Error::Sys(_) => anyhow::anyhow!("Local sign-in or profile storage failed"),
         _ => anyhow::anyhow!("the request to Microsoft did not complete"),
     }
 }
@@ -226,7 +293,31 @@ fn safe_error(e: oneup_graph::Error) -> anyhow::Error {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use clap::Parser;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[test]
+    fn profile_arguments_require_an_expected_user_and_a_single_name() {
+        let parse = |extra: &[&str]| {
+            crate::Cli::try_parse_from(
+                ["oneup", "org-check", "--tenant", "11112222-3333-4444-aaaa-abcdef123456"]
+                    .into_iter()
+                    .chain(extra.iter().copied())
+                    .chain(["drive"]),
+            )
+        };
+        let user = "aabbccdd-1234-5678-9abc-123456789abc";
+        let cli = parse(&["--user", user, "--profile", "Test-Work", "--sign-in"]).unwrap();
+        let crate::Cmd::OrgCheck(args) = cli.cmd else { panic!("expected org-check") };
+        assert_eq!(args.profile.as_deref(), Some("test-work"));
+        assert!(args.sign_in);
+        assert!(parse(&["--user", user, "--profile", "test-work", "--forget"]).is_ok());
+        assert!(parse(&["--user", user, "--profile", "test-work"]).is_ok());
+        assert!(parse(&["--profile", "test-work"]).is_err());
+        assert!(parse(&["--user", user, "--profile", "../OneUpDrive"]).is_err());
+        assert!(parse(&["--sign-in"]).is_err());
+        assert!(parse(&["--user", user, "--profile", "test-work", "--sign-in", "--forget"]).is_err());
+    }
 
     async fn delta_case(items: Vec<Value>) -> (Result<()>, Vec<u8>) {
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

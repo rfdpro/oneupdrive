@@ -17,8 +17,20 @@ use tokio::sync::Mutex;
 
 use crate::{Error, Result};
 
+mod organizational_user;
+pub use organizational_user::OrganizationalUserId;
+
 const ENTRA_HOST: &str = "https://login.microsoftonline.com";
 const CONSUMER_TENANT: &str = "9188040d-6c67-4c5b-b112-36a304b66dad";
+
+fn is_nonzero_guid(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(i, byte)| match i {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+        && value != "00000000-0000-0000-0000-000000000000"
+}
 
 /// An organizational Entra tenant's immutable GUID in hyphenated form.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,14 +40,7 @@ impl FromStr for TenantId {
     type Err = Error;
 
     fn from_str(value: &str) -> Result<Self> {
-        if value.len() != 36
-            || !value.bytes().enumerate().all(|(i, byte)| match i {
-                8 | 13 | 18 | 23 => byte == b'-',
-                _ => byte.is_ascii_hexdigit(),
-            })
-            || value.eq_ignore_ascii_case(CONSUMER_TENANT)
-            || value == "00000000-0000-0000-0000-000000000000"
-        {
+        if !is_nonzero_guid(value) || value.eq_ignore_ascii_case(CONSUMER_TENANT) {
             return Err(Error::Invalid("Enter the organizational tenant ID as a GUID."));
         }
         Ok(Self(value.to_ascii_lowercase()))
@@ -222,9 +227,12 @@ pub struct Auth {
     store: Box<dyn TokenStore>,
     authority: AuthAuthority,
     oauth_endpoint: String,
+    organizational_user: Option<OrganizationalUserId>,
+    #[cfg(test)]
+    graph_me_for_tests: Option<String>,
     /// Serialises refreshes so concurrent requests don't stampede the token endpoint.
     access: Mutex<Option<Access>>,
-    /// Until when the token endpoint asked us to wait ([`Auth::retry_after`]).
+    /// Until when OAuth or Graph asked us to wait ([`Auth::retry_after`]).
     retry_at: std::sync::Mutex<Option<Instant>>,
 }
 
@@ -304,6 +312,27 @@ impl Auth {
         Ok(Self::with_client(http, client_id, scope, store, authority))
     }
 
+    /// Uses an explicit Entra tenant and verifies the signed-in Graph user
+    /// before accepting access or refresh tokens. Adds delegated `User.Read`.
+    /// A persistent store must be dedicated to this client, tenant and user.
+    pub fn new_for_organizational_user(
+        client_id: String,
+        scope: &str,
+        store: Box<dyn TokenStore>,
+        tenant: TenantId,
+        user: OrganizationalUserId,
+    ) -> Result<Self> {
+        let mut auth = Self::new_with_authority(client_id, scope, store, AuthAuthority::Tenant(tenant))?;
+        if !scope.split_ascii_whitespace().any(|s| s == "User.Read") {
+            if !scope.is_empty() {
+                auth.scope.push(' ');
+            }
+            auth.scope.push_str("User.Read");
+        }
+        auth.organizational_user = Some(user);
+        Ok(auth)
+    }
+
     pub fn authority(&self) -> &AuthAuthority {
         &self.authority
     }
@@ -323,6 +352,9 @@ impl Auth {
             store,
             authority,
             oauth_endpoint,
+            organizational_user: None,
+            #[cfg(test)]
+            graph_me_for_tests: None,
             access: Mutex::new(None),
             retry_at: std::sync::Mutex::new(None),
         }
@@ -400,9 +432,10 @@ impl Auth {
     }
 
     /// Uses `token` as the access token for the next hour, without signing
-    /// in (tests against a loopback server).
+    /// in (tests against a loopback server). Bound auth requires verification.
     #[doc(hidden)]
     pub async fn set_access_for_tests(&self, token: &str) {
+        assert!(self.organizational_user.is_none(), "bound organizational auth requires a verified token");
         *self.access.lock().await =
             Some(Access { token: token.to_string(), refresh_at: Instant::now() + Duration::from_secs(3600) });
     }
@@ -427,11 +460,20 @@ impl Auth {
         Ok(Access { token: t.access_token, refresh_at })
     }
 
-    /// How long the token endpoint asked to be left alone (`Retry-After`
-    /// on its last 429/503); zero if it didn't.
+    /// How long the sign-in or verification endpoint asked to wait,
+    /// or zero when there is no outstanding `Retry-After`.
     pub fn retry_after(&self) -> Duration {
         let until = *self.retry_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         until.map_or(Duration::ZERO, |t| t.saturating_duration_since(Instant::now()))
+    }
+
+    fn record_retry_after(&self, response: &reqwest::Response) {
+        let after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
+            .and_then(|s| Instant::now().checked_add(Duration::from_secs(s)));
+        *self.retry_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = after;
     }
 
     async fn token_request(&self, grant: Grant<'_>) -> Result<TokenResponse> {
@@ -461,15 +503,14 @@ impl Auth {
             if personal {
                 return Ok(resp.json().await?);
             }
-            return organizational_tokens(resp).await;
+            let tokens = organizational_tokens(resp).await?;
+            if let Some(user) = &self.organizational_user {
+                self.verify_organizational_user(user, &tokens.access_token).await?;
+            }
+            return Ok(tokens);
         }
         let status = resp.status().as_u16();
-        let after = resp
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
-            .and_then(|s| Instant::now().checked_add(Duration::from_secs(s)));
-        *self.retry_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = after;
+        self.record_retry_after(&resp);
         let body = crate::error_body(resp).await.map_err(reqwest::Error::without_url)?;
         Err(if personal { refusal(status, &body) } else { organizational_refusal(status, &body, refreshing) })
     }
@@ -518,7 +559,8 @@ impl Auth {
         if t.refresh_token.is_none() {
             return Err(Error::Auth("no refresh token returned (is offline_access granted?)".into()));
         }
-        *self.access.lock().await = Some(self.accept(t)?);
+        let mut access = self.access.lock().await;
+        *access = Some(self.accept(t)?);
         Ok(())
     }
 }
@@ -675,7 +717,7 @@ mod tests {
         }
     }
 
-    async fn read_token_request(listener: &TcpListener) -> (TcpStream, std::collections::HashMap<String, String>) {
+    async fn fixture_headers(listener: &TcpListener) -> (BufReader<TcpStream>, String) {
         let (stream, _) = listener.accept().await.unwrap();
         let mut stream = BufReader::new(stream);
         let mut headers = String::new();
@@ -685,8 +727,13 @@ mod tests {
                 break;
             }
         }
-        assert!(headers.starts_with(&format!("POST /{TENANT}/oauth2/v2.0/token HTTP/1.1\r\n")));
         assert!(headers.contains("cache-control: no-store\r\n"));
+        (stream, headers)
+    }
+
+    async fn read_token_request(listener: &TcpListener) -> (TcpStream, std::collections::HashMap<String, String>) {
+        let (mut stream, headers) = fixture_headers(listener).await;
+        assert!(headers.starts_with(&format!("POST /{TENANT}/oauth2/v2.0/token HTTP/1.1\r\n")));
         let length = headers.lines().find_map(|line| line.strip_prefix("content-length: ")).unwrap().parse().unwrap();
         let mut bytes = vec![0; length];
         stream.read_exact(&mut bytes).await.unwrap();
@@ -703,13 +750,174 @@ mod tests {
 
     async fn token_fixture_response(stream: &mut TcpStream, access: &str, refresh: &str) {
         let body = format!(r#"{{"access_token":"{access}", "refresh_token":"{refresh}", "expires_in":3600}}"#);
+        fixture_response(stream, "200 OK", "", &body).await;
+    }
+
+    async fn fixture_response(stream: &mut TcpStream, status: &str, headers: &str, body: &str) {
         stream
             .write_all(
-                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
-                    .as_bytes(),
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
             )
             .await
             .unwrap();
+    }
+
+    const EXPECTED_USER: &str = "44445555-6666-7777-bbbb-bcdefa123456";
+    const DIFFERENT_USER: &str = "44445555-6666-7777-bbbb-bcdefa123457";
+
+    fn bound_auth_for_fixture(listener: &TcpListener) -> Auth {
+        let mut auth = Auth::new_for_organizational_user(
+            "app-id".into(),
+            READ_ONLY_SCOPE,
+            Box::<EphemeralTokenStore>::default(),
+            TENANT.parse().unwrap(),
+            EXPECTED_USER.parse().unwrap(),
+        )
+        .unwrap();
+        auth.http = oauth_http_builder().https_only(false).no_proxy().build().unwrap();
+        let address = listener.local_addr().unwrap();
+        auth.oauth_endpoint = format!("http://{address}/{TENANT}/oauth2/v2.0");
+        auth.graph_me_for_tests = Some(format!("http://{address}/v1.0/me?$select=id"));
+        auth
+    }
+
+    async fn me_fixture_request(listener: &TcpListener, access: &str) -> TcpStream {
+        let (stream, headers) = fixture_headers(listener).await;
+        assert!(headers.starts_with("GET /v1.0/me?$select=id HTTP/1.1\r\n"));
+        assert!(headers.contains(&format!("authorization: Bearer {access}\r\n")));
+        stream.into_inner()
+    }
+
+    #[test]
+    fn organizational_user_ids_require_a_nonzero_guid() {
+        let user: OrganizationalUserId = EXPECTED_USER.to_ascii_uppercase().parse().unwrap();
+        assert_eq!(user.to_string(), EXPECTED_USER);
+        assert!(!format!("{user:?}").contains(EXPECTED_USER));
+        for invalid in
+            ["person@example.com", "00000000-0000-0000-0000-000000000000", " 44445555-6666-7777-bbbb-bcdefa123456"]
+        {
+            assert!(invalid.parse::<OrganizationalUserId>().is_err());
+        }
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "bound organizational auth requires a verified token")]
+    async fn bound_auth_rejects_loopback_token_injection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let auth = bound_auth_for_fixture(&listener);
+        auth.set_access_for_tests("unverified-access").await;
+    }
+
+    #[tokio::test]
+    async fn bound_sign_in_preserves_the_verified_tokens_if_another_user_signs_in() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let auth = bound_auth_for_fixture(&listener);
+        let (opened, mut authorization_url) = tokio::sync::mpsc::channel::<url::Url>(1);
+        let fixture = tokio::spawn(async move {
+            for (access, refresh, user) in
+                [("right-access", "right-refresh", EXPECTED_USER), ("wrong-access", "wrong-refresh", DIFFERENT_USER)]
+            {
+                let url = authorization_url.recv().await.unwrap();
+                assert_eq!(url.path(), format!("/{TENANT}/oauth2/v2.0/authorize"));
+                let params: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+                assert_eq!(params["scope"], format!("{READ_ONLY_SCOPE} User.Read"));
+                let redirect = url::Url::parse(&params["redirect_uri"]).unwrap();
+                let mut browser = TcpStream::connect(("127.0.0.1", redirect.port().unwrap())).await.unwrap();
+                browser
+                    .write_all(format!("GET /?code=fixture-code&state={} HTTP/1.1\r\n\r\n", params["state"]).as_bytes())
+                    .await
+                    .unwrap();
+                let (mut stream, form) = read_token_request(&listener).await;
+                assert_eq!(form["grant_type"], "authorization_code");
+                assert_eq!(form["scope"], params["scope"]);
+                token_fixture_response(&mut stream, access, refresh).await;
+                let mut stream = me_fixture_request(&listener, access).await;
+                fixture_response(&mut stream, "200 OK", "", &format!(r#"{{"id":"{user}"}}"#)).await;
+            }
+        });
+        let open = |url: &str| opened.try_send(url::Url::parse(url).unwrap()).unwrap();
+        auth.sign_in_with_browser(true, open).await.unwrap();
+        assert_eq!(auth.access_token().await.unwrap(), "right-access");
+        assert_eq!(auth.store.load().unwrap().as_deref(), Some("right-refresh"));
+        let error = auth.sign_in_with_browser(true, open).await.unwrap_err();
+        assert!(matches!(&error, Error::Invalid(message) if message.contains("does not match")));
+        assert!(!error.to_string().contains(DIFFERENT_USER));
+        assert_eq!(auth.access_token().await.unwrap(), "right-access");
+        assert_eq!(auth.store.load().unwrap().as_deref(), Some("right-refresh"));
+        fixture.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bound_refresh_does_not_cache_or_save_tokens_for_a_different_user() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let auth = bound_auth_for_fixture(&listener);
+        auth.store.save("original-refresh").unwrap();
+        let fixture = tokio::spawn(async move {
+            for (access, rotated, user) in [
+                ("wrong-access", "wrong-refresh", DIFFERENT_USER.to_owned()),
+                ("right-access", "right-refresh", EXPECTED_USER.to_ascii_uppercase()),
+            ] {
+                let (mut stream, form) = read_token_request(&listener).await;
+                assert_eq!(form["grant_type"], "refresh_token");
+                assert_eq!(form["refresh_token"], "original-refresh");
+                token_fixture_response(&mut stream, access, rotated).await;
+                let mut stream = me_fixture_request(&listener, access).await;
+                fixture_response(&mut stream, "200 OK", "", &format!(r#"{{"id":"{user}"}}"#)).await;
+            }
+        });
+        assert!(
+            matches!(auth.access_token().await, Err(Error::Invalid(message)) if message.contains("does not match"))
+        );
+        assert!(auth.access.lock().await.is_none());
+        assert_eq!(auth.store.load().unwrap().as_deref(), Some("original-refresh"));
+        assert_eq!(auth.access_token().await.unwrap(), "right-access");
+        assert_eq!(auth.access_token().await.unwrap(), "right-access");
+        assert_eq!(auth.store.load().unwrap().as_deref(), Some("right-refresh"));
+        fixture.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bound_refresh_rejects_invalid_verification_responses_and_honors_retry_after() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let auth = bound_auth_for_fixture(&listener);
+        auth.store.save("original-refresh").unwrap();
+        let fixture = tokio::spawn(async move {
+            let oversized = format!(r#"{{"id":"{EXPECTED_USER}","extra":"{}"}}"#, "PRIVATE-DETAIL".repeat(400));
+            for (status, headers, body) in [
+                ("200 OK", "", r#"{"id":"PRIVATE-DETAIL"}"#),
+                ("200 OK", "", &oversized),
+                ("307 Temporary Redirect", "Location: /leaked\r\n", "PRIVATE-DETAIL"),
+                (
+                    "401 Unauthorized",
+                    "WWW-Authenticate: Bearer error=\"insufficient_claims\", claims=\"PRIVATE-DETAIL\"\r\n",
+                    "PRIVATE-DETAIL",
+                ),
+                ("429 Too Many Requests", "Retry-After: 60\r\n", "PRIVATE-DETAIL"),
+            ] {
+                let (mut stream, form) = read_token_request(&listener).await;
+                assert_eq!(form["refresh_token"], "original-refresh");
+                token_fixture_response(&mut stream, "fixture-access", "replacement-refresh").await;
+                let mut stream = me_fixture_request(&listener, "fixture-access").await;
+                fixture_response(&mut stream, status, headers, body).await;
+            }
+            assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err());
+        });
+        for status in [None, None, Some(307), Some(401), Some(429), Some(429)] {
+            let error = auth.access_token().await.unwrap_err();
+            assert_eq!(error.status(), status, "{error}");
+            if status == Some(401) {
+                assert!(matches!(error, Error::ClaimsChallenge));
+            }
+            assert!(!error.to_string().contains("PRIVATE-DETAIL"));
+            assert!(auth.access.lock().await.is_none());
+            assert_eq!(auth.store.load().unwrap().as_deref(), Some("original-refresh"));
+        }
+        assert!(auth.retry_after() > Duration::from_secs(50));
+        fixture.await.unwrap();
     }
 
     #[tokio::test]
