@@ -23,3 +23,23 @@ fn inventory_checks_profile_and_data_dir_before_authentication() {
     assert!(String::from_utf8_lossy(&custom_data_dir.stderr).contains("org-check does not use a data folder"));
     assert!(!data_dir.exists());
 }
+
+#[test]
+fn file_verification_requires_a_profile_before_authentication() {
+    let output = Command::new(env!("CARGO_BIN_EXE_oneup"))
+        .env_remove("ONEUP_CLIENT_ID")
+        .args([
+            "org-check",
+            "--tenant",
+            "11112222-3333-4444-aaaa-abcdef123456",
+            "verify-file",
+            "test-drive",
+            "test-item",
+            "--folder-id",
+            "test-folder",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("verify-file requires --profile and --user"));
+}

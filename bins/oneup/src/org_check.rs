@@ -10,6 +10,7 @@ use oneup_graph::{Aimd, Auth, Graph, TokenStore};
 use serde_json::{Value, json};
 
 mod inventory;
+mod verify_file;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -58,6 +59,14 @@ enum Check {
     Delta { drive_id: String },
     /// Save and resume a read-only drive inventory in a named lab profile
     Inventory { drive_id: String },
+    /// Verify a file from a completed lab inventory without saving its contents
+    VerifyFile {
+        drive_id: String,
+        item_id: String,
+        /// Limit verification to this folder and its descendants
+        #[arg(long)]
+        folder_id: Option<String>,
+    },
     /// Check cloud metadata for opening an Office file
     Office { drive_id: String, item_id: String },
 }
@@ -67,16 +76,22 @@ impl Check {
         match self {
             Self::Drive => oneup_graph::auth::READ_ONLY_SCOPE,
             Self::Sites { .. } | Self::Libraries { .. } => "Sites.Read.All offline_access",
-            Self::Folder { .. } | Self::Delta { .. } | Self::Inventory { .. } | Self::Office { .. } => {
-                "Files.Read.All offline_access"
-            }
+            Self::Folder { .. }
+            | Self::Delta { .. }
+            | Self::Inventory { .. }
+            | Self::VerifyFile { .. }
+            | Self::Office { .. } => "Files.Read.All offline_access",
         }
     }
 }
 
 pub async fn run(client_id: Option<&str>, args: &Args) -> Result<()> {
-    if matches!(args.check, Check::Inventory { .. }) && args.profile.is_none() {
-        bail!("inventory requires --profile and --user");
+    if args.profile.is_none() {
+        match args.check {
+            Check::Inventory { .. } => bail!("inventory requires --profile and --user"),
+            Check::VerifyFile { .. } => bail!("verify-file requires --profile and --user"),
+            _ => {}
+        }
     }
     let client_id = client_id
         .filter(|id| !id.trim().is_empty())
@@ -125,6 +140,10 @@ pub async fn run(client_id: Option<&str>, args: &Args) -> Result<()> {
         Check::Inventory { drive_id } => {
             let profile = profile.as_deref().context("pass --profile for this inventory")?;
             inventory::run(&graph, profile, drive_id, args.pages, &mut output).await
+        }
+        Check::VerifyFile { drive_id, item_id, folder_id } => {
+            let profile = profile.as_deref().context("pass --profile for file verification")?;
+            verify_file::run(&graph, profile, drive_id, item_id, folder_id.as_deref(), &mut output).await
         }
         other => check(&graph, other, args.pages, &mut output).await,
     }
@@ -262,7 +281,7 @@ async fn check(graph: &Graph, check: &Check, pages: u8, output: &mut impl std::i
                 }
             }
         }
-        Check::Inventory { .. } => bail!("inventory requires a named lab profile"),
+        Check::Inventory { .. } | Check::VerifyFile { .. } => bail!("this check requires a named lab profile"),
         Check::Office { drive_id, item_id } => {
             let item = graph.organizational_office_item(drive_id, item_id).await.map_err(safe_error)?;
             let handler =

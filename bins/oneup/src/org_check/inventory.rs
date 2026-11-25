@@ -73,7 +73,7 @@ async fn advance(
     Ok(())
 }
 
-fn seal_bookmark(binding: &str, link: &str) -> Result<String> {
+pub(super) fn seal_bookmark(binding: &str, link: &str) -> Result<String> {
     let size = binding.len().saturating_add(link.len()).saturating_add(1);
     if binding.contains('\n') || link.is_empty() || size > MAX_BOOKMARK_BYTES {
         bail!("invalid inventory bookmark");
@@ -89,7 +89,7 @@ fn seal_bookmark(binding: &str, link: &str) -> Result<String> {
     Ok(serde_json::to_string(&sealed)?)
 }
 
-fn open_bookmark(binding: &str, sealed: &str) -> Result<String> {
+pub(super) fn open_bookmark(binding: &str, sealed: &str) -> Result<String> {
     let invalid = || anyhow::anyhow!("invalid stored inventory bookmark");
     if sealed.len() > MAX_SEALED_BYTES * 4 + 2 {
         return Err(invalid());

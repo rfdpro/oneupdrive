@@ -55,13 +55,27 @@ impl OrgProfileStore {
     /// Opens a profile's only inventory. Call after checking the connected account,
     /// drive and root. The inventory cannot outlive the profile session lock.
     pub fn open_inventory(&self) -> Result<OrgInventoryStore<'_>> {
+        self.open_inventory_impl(true)
+    }
+
+    /// Opens an existing inventory for qualification without provisioning a new one.
+    pub fn open_existing_inventory(&self) -> Result<OrgInventoryStore<'_>> {
+        self.open_inventory_impl(false)
+    }
+
+    fn open_inventory_impl(&self, create: bool) -> Result<OrgInventoryStore<'_>> {
         let profile = self.inventory_open.try_lock().map_err(|_| anyhow::anyhow!("The inventory is in use."))?;
         let profile_dir = self.path.parent().context("Missing qualification profile directory")?;
         require_unsynced(profile_dir)?;
         let dir = profile_dir.join(DIRECTORY);
         match fs::symlink_metadata(&dir) {
             Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => self.provision_inventory(profile_dir, &dir)?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if !create {
+                    bail!("Run org-check inventory for this profile first.");
+                }
+                self.provision_inventory(profile_dir, &dir)?;
+            }
             Err(err) => return Err(err).context("Checking the qualification inventory directory"),
         }
         let directory = pin_directory(&dir, false)?;
@@ -181,6 +195,7 @@ mod tests {
         let namespace = fixture.path().join("lab-namespace");
         let profile = open(&namespace, "lab");
         let dir = namespace.join("profile-lab").join(DIRECTORY);
+        assert!(profile.open_existing_inventory().is_err());
         assert!(!dir.exists());
         let mut inventory = profile.open_inventory().unwrap();
         inventory.write_durable(|ops| ops.meta_set_ahead("inventory-test", "committed")).unwrap();
@@ -189,7 +204,7 @@ mod tests {
         drop(inventory);
         drop(profile);
         let profile = open(&namespace, "lab");
-        let inventory = profile.open_inventory().unwrap();
+        let inventory = profile.open_existing_inventory().unwrap();
         assert_eq!(inventory.read(|ops| ops.meta_get("inventory-test")).unwrap().as_deref(), Some("committed"));
         let another = open(&namespace, "other");
         assert!(another.open_inventory().unwrap().read(|ops| ops.meta_get("inventory-test")).unwrap().is_none());

@@ -90,6 +90,8 @@ The Office metadata check addresses a single file by its drive and item IDs. It 
 
 `org-check inventory` verifies the account, drive and root before opening a separate SQLite database in the named lab profile. The profile's inventory belongs to one drive and root. A durable SQLite transaction commits each accepted page together with its DPAPI-encrypted continuation. The command follows that continuation on restart. An incomplete feed keeps its last accepted page, and an expired continuation leaves the checkpoint available for diagnosis.
 
+`org-check verify-file` reads a file's expected version, size, hash and folder ancestry from a completed lab inventory. It checks the current Graph metadata and ancestry before and after reading the content. It follows one Graph download redirect to an allowed storage host without sending the Graph bearer there. It streams into QuickXorHash up to the saved size, then reports only the verified byte count and outcome. [Microsoft Graph content downloads](https://learn.microsoft.com/en-us/graph/api/driveitem-get-content?view=graph-rest-1.0)
+
 `oneup_remote::organization` validates each page before ingesting live items. Ambiguous removals and incomplete entries block the page. A row that names another drive or contains a shortcut target also blocks the page. The inventory supports metadata qualification. Sync planning and effects use the product's Personal mirror. [Data safety](data-safety.md)
 
 ## Testing

@@ -4,7 +4,9 @@
 
 use oneup_graph::{DriveItem, Page};
 use oneup_remote::ingest::{Tally, resolve_local_orphans};
-use oneup_remote::organization::{Blocked, Error, apply_checkpointed_page, apply_delta_page, read_checkpoint};
+use oneup_remote::organization::{
+    Blocked, Error, apply_checkpointed_page, apply_delta_page, inspect_file, read_checkpoint,
+};
 use oneup_rules::ExcludeSet;
 use oneup_store::{Cursor, CursorState, Store};
 use oneup_sync::{Base, LocalId, NodeKind, ROOT, RemoteId};
@@ -227,6 +229,124 @@ fn rejects_the_wrong_stored_or_reported_drive_root() {
 const BINDING: &str = "v1:tenant:user:app:scope:profile:drive:root";
 const NEXT_SEAL: &str = "[153,112,92,227]";
 const FINAL_SEAL: &str = "[252,179,230,140]";
+
+const NESTED_FOLDER: &str = r#"{"id":"nested","name":"Monthly","folder":{},"parentReference":{"id":"folder"}}"#;
+const NESTED_FILE: &str = r#"{
+    "id":"file","name":"Report.txt","size":42,"eTag":"v1","parentReference":{"id":"nested"},
+    "file":{"hashes":{"quickXorHash":"AQEBAQEBAQEBAQEBAQEBAQEBAQE="}}
+}"#;
+
+fn inspection_inventory(binding: &str, first: &Page, sealed: &str) -> Store {
+    let mut store = Store::open_in_memory().unwrap();
+    apply_checkpointed_page(&mut store, &ExcludeSet::none(), binding, "root", None, sealed, Ok(first)).unwrap();
+    store
+}
+
+#[test]
+fn inspection_returns_only_the_bound_nested_file_version_and_checkpoint() {
+    let mut first = inspection_inventory(BINDING, &page(&[ROOT_ENTRY, FOLDER, NESTED_FOLDER, NESTED_FILE]), FINAL_SEAL);
+    let other_binding = "another-account-and-drive";
+    let other_file = NESTED_FILE.replace("42", "93").replace("v1", "v2");
+    let mut other =
+        inspection_inventory(other_binding, &page(&[ROOT_ENTRY, FOLDER, NESTED_FOLDER, &other_file]), NEXT_SEAL);
+
+    for (store, binding, size, etag, sealed) in
+        [(&mut first, BINDING, 42, "v1", FINAL_SEAL), (&mut other, other_binding, 93, "v2", NEXT_SEAL)]
+    {
+        let file = inspect_file(store, binding, "root", "folder", "file").unwrap();
+        assert_eq!(file.size, size);
+        assert_eq!(file.etag, etag);
+        assert_eq!(file.quickxor, [1; 20]);
+        assert_eq!(file.parent_id, "nested");
+        assert_eq!(file.sealed_checkpoint, sealed);
+        let from_root = inspect_file(store, binding, "root", "root", "file").unwrap();
+        assert_eq!(from_root.etag, etag);
+        assert_eq!(store.read(|ops| ops.durable_commits()).unwrap(), 1);
+    }
+    assert!(matches!(
+        inspect_file(&mut other, BINDING, "root", "folder", "file"),
+        Err(Error::Blocked(Blocked::BindingMismatch))
+    ));
+    assert!(matches!(
+        inspect_file(&mut first, BINDING, "wrong-root", "folder", "file"),
+        Err(Error::Blocked(Blocked::RootMismatch))
+    ));
+}
+
+#[test]
+fn inspection_distinguishes_a_partial_inventory_from_missing_or_out_of_scope_items() {
+    let sibling = r#"{"id":"sibling","name":"Other","folder":{},"parentReference":{"id":"root"}}"#;
+    let mut store = inspection_inventory(
+        BINDING,
+        &partial_page(&[ROOT_ENTRY, FOLDER, NESTED_FOLDER, NESTED_FILE, sibling]),
+        NEXT_SEAL,
+    );
+    assert!(matches!(
+        inspect_file(&mut store, BINDING, "root", "folder", "file"),
+        Err(Error::Blocked(Blocked::InventoryIncomplete))
+    ));
+    apply_checkpointed_page(
+        &mut store,
+        &ExcludeSet::none(),
+        BINDING,
+        "root",
+        Some(NEXT_SEAL),
+        FINAL_SEAL,
+        Ok(&page(&[])),
+    )
+    .unwrap();
+    for (folder, file, expected) in [
+        ("absent", "file", Blocked::InventoryFolderMissing),
+        ("folder", "absent", Blocked::InventoryFileMissing),
+        ("folder", "nested", Blocked::InventoryFileMissing),
+        ("sibling", "file", Blocked::InventoryFileOutsideFolder),
+    ] {
+        assert!(
+            matches!(inspect_file(&mut store, BINDING, "root", folder, file), Err(Error::Blocked(e)) if e == expected)
+        );
+    }
+}
+
+#[test]
+fn inspection_rejects_damaged_parent_chains_even_above_the_selected_folder() {
+    let mut store = inspection_inventory(BINDING, &page(&[ROOT_ENTRY, FOLDER, NESTED_FOLDER, NESTED_FILE]), FINAL_SEAL);
+    for (folder, parent) in [("folder", "nested"), ("folder", "missing"), ("folder", "file"), ("nested", "nested")] {
+        let original = store.read(|ops| ops.get_item(folder)).unwrap().unwrap();
+        let mut damaged = original.clone();
+        damaged.parent_id = Some(parent.into());
+        store.write(|ops| ops.upsert_item(&damaged, false)).unwrap();
+        assert!(matches!(
+            inspect_file(&mut store, BINDING, "root", "folder", "file"),
+            Err(Error::Blocked(Blocked::UnresolvedParents))
+        ));
+        store.write(|ops| ops.upsert_item(&original, false)).unwrap();
+    }
+    let folder = store.read(|ops| ops.get_item("folder")).unwrap().unwrap();
+    store.write(|ops| ops.upsert_item(&folder, true)).unwrap();
+    assert!(matches!(
+        inspect_file(&mut store, BINDING, "root", "nested", "file"),
+        Err(Error::Blocked(Blocked::UnresolvedParents))
+    ));
+}
+
+#[test]
+fn inspection_requires_a_valid_size_etag_and_quickxorhash() {
+    let mut store = inspection_inventory(BINDING, &page(&[ROOT_ENTRY, FOLDER, NESTED_FOLDER, NESTED_FILE]), FINAL_SEAL);
+    let original = store.read(|ops| ops.get_item("file")).unwrap().unwrap();
+    let mut no_hash = original.clone();
+    no_hash.qxh = None;
+    let mut no_etag = original.clone();
+    no_etag.etag = Some(String::new());
+    let mut bad_size = original;
+    bad_size.size = -1;
+    for damaged in [no_hash, no_etag, bad_size] {
+        store.write(|ops| ops.upsert_item(&damaged, false)).unwrap();
+        assert!(matches!(
+            inspect_file(&mut store, BINDING, "root", "folder", "file"),
+            Err(Error::Blocked(Blocked::InventoryFileVersion))
+        ));
+    }
+}
 
 struct TempDb(std::path::PathBuf);
 

@@ -8,6 +8,7 @@ use crate::model::{CollectionPage, Drive, DriveItem, ITEM_SELECT, Page, ParentRe
 use crate::{Error, Result};
 
 mod office;
+mod verify;
 pub use office::OrganizationalOfficeItem;
 
 const DRIVE_SELECT: &str = "id,driveType,name,webUrl,owner";
@@ -785,5 +786,106 @@ mod tests {
         let graph = Graph::for_tests(&format!("{base}/v1.0"), 1).await;
         assert!(matches!(graph.organizational_drives_page(None).await, Err(Error::ResponseTooLarge)));
         assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn verifies_current_file_and_folder_metadata_by_drive_and_item() {
+        let (graph, server) = fixture(|_| {
+            vec![
+                Reply::json(
+                    format!("/drives/b%21abc/items/file%2Fid?$select={ITEM_SELECT},remoteItem"),
+                    json!({
+                        "id": "file/id", "size": 42, "eTag": "version",
+                        "parentReference": {"driveId": "b!abc", "id": "folder"},
+                        "file": {"hashes": {"quickXorHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAA="}}
+                    }),
+                ),
+                Reply::json(
+                    format!("/drives/b%21abc/items/folder?$select={ITEM_SELECT},remoteItem"),
+                    json!({"id": "folder", "folder": {}, "parentReference": {"driveId": "b!abc", "id": "root"}}),
+                ),
+            ]
+        })
+        .await;
+        let file = graph.organizational_file("b!abc", "file/id").await.unwrap();
+        assert_eq!(file.parent_id(), Some("folder"));
+        assert_eq!(file.size, Some(42));
+        assert_eq!(file.e_tag.as_deref(), Some("version"));
+        assert_eq!(file.quick_xor_hash(), Some([0; 20]));
+        let folder = graph.organizational_folder("b!abc", "folder").await.unwrap();
+        assert_eq!(folder.parent_id(), Some("root"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn verifies_only_the_requested_kind_of_live_direct_item() {
+        let path = format!("/drives/drive/items/item?$select={ITEM_SELECT},remoteItem");
+        let changes = [
+            ("id", json!("different-item")),
+            ("parentReference", json!({"driveId": "different-drive", "id": "parent"})),
+            ("parentReference", json!({"id": "parent"})),
+            ("parentReference", json!(null)),
+            ("deleted", json!({})),
+            ("package", json!({})),
+            ("remoteItem", json!({"id": "shortcut-target"})),
+        ];
+        let item = json!({"id": "item", "parentReference": {"driveId": "drive", "id": "parent"}});
+        let (graph, server) = fixture(|_| {
+            changes
+                .iter()
+                .flat_map(|(field, value)| {
+                    ["file", "folder"].map(|kind| {
+                        let mut changed = item.clone();
+                        changed[kind] = json!({});
+                        changed[*field] = value.clone();
+                        Reply::json(&path, changed)
+                    })
+                })
+                .chain(["folder", "file"].map(|wrong_kind| {
+                    let mut wrong_item = item.clone();
+                    wrong_item[wrong_kind] = json!({});
+                    Reply::json(&path, wrong_item)
+                }))
+                .collect()
+        })
+        .await;
+        for _ in 0..=changes.len() {
+            assert!(matches!(graph.organizational_file("drive", "item").await, Err(Error::Invalid(_))));
+            assert!(matches!(graph.organizational_folder("drive", "item").await, Err(Error::Invalid(_))));
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn organizational_verification_redacts_refusals_and_never_follows_metadata_redirects() {
+        let (other_origin, other_requests) =
+            super::super::tests::serve_capture(vec![super::super::tests::answer("200 OK", "{}")]).await;
+        let path = format!("/drives/drive/items/item?$select={ITEM_SELECT},remoteItem");
+        let (graph, server) = fixture(|_| {
+            vec![
+                Reply {
+                    status: "302 Found",
+                    headers: format!("Location: {other_origin}/redirect?secret-location\r\n"),
+                    ..Reply::json(&path, json!({"private-redirect": true}))
+                },
+                Reply {
+                    status: "403 Forbidden",
+                    ..Reply::json("/drives/drive/items/item/content", json!({"private-policy": true}))
+                },
+                Reply::json(&path, json!({"id": "item", "size": "private-parse-value"})),
+            ]
+        })
+        .await;
+        let error = graph.organizational_file("drive", "item").await.unwrap_err();
+        assert_eq!(error.status(), Some(302));
+        assert!(!format!("{error} {error:?}").contains("secret-location"));
+        let error = graph.organizational_content("drive", "item", 64, &mut Vec::new()).await.unwrap_err();
+        assert_eq!(error.status(), Some(403));
+        assert!(!format!("{error} {error:?}").contains("private-policy"));
+        let error = graph.organizational_file("drive", "item").await.unwrap_err();
+        assert!(matches!(error, Error::Invalid("invalid Graph drive inventory metadata")));
+        assert!(!format!("{error} {error:?}").contains("private-parse-value"));
+        assert!(other_requests.lock().unwrap().is_empty());
+        server.await.unwrap();
     }
 }

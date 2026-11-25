@@ -39,6 +39,16 @@ pub enum Blocked {
     BindingMismatch,
     #[error("The organizational inventory state is missing or invalid")]
     InventoryState,
+    #[error("Finish the organizational inventory before inspecting a file")]
+    InventoryIncomplete,
+    #[error("The selected folder was not found in the organizational inventory")]
+    InventoryFolderMissing,
+    #[error("The selected file was not found in the organizational inventory")]
+    InventoryFileMissing,
+    #[error("The selected file is outside the selected folder")]
+    InventoryFileOutsideFolder,
+    #[error("The organizational inventory lacks valid size, eTag or QuickXorHash for the selected file")]
+    InventoryFileVersion,
     #[error("The organizational inventory checkpoint changed")]
     CheckpointChanged,
     #[error("The organizational inventory contains unresolved or invalid parent folders")]
@@ -191,7 +201,12 @@ fn root_present(ops: &Ops<'_>, root_id: &str) -> Result<bool, Error> {
     }
 }
 
-fn get_checkpoint(ops: &Ops<'_>, binding: &str, root_id: &str) -> Result<Option<String>, Error> {
+struct InventoryCheckpoint {
+    sealed: String,
+    complete: bool,
+}
+
+fn get_checkpoint(ops: &Ops<'_>, binding: &str, root_id: &str) -> Result<Option<InventoryCheckpoint>, Error> {
     let Some(saved_binding) = ops.meta_get(BINDING_KEY)? else {
         if has_inventory_metadata(ops)?
             || ops.has_remote_entries()?
@@ -224,7 +239,7 @@ fn get_checkpoint(ops: &Ops<'_>, binding: &str, root_id: &str) -> Result<Option<
     if !valid || !valid_sealed_checkpoint(sealed) {
         return Err(Blocked::InventoryState.into());
     }
-    Ok(Some(sealed.to_owned()))
+    Ok(Some(InventoryCheckpoint { sealed: sealed.to_owned(), complete: state == "complete" }))
 }
 
 fn valid_sealed_checkpoint(sealed: &str) -> bool {
@@ -239,7 +254,99 @@ fn valid_sealed_checkpoint(sealed: &str) -> bool {
 /// decrypt a returned checkpoint before using its continuation link.
 pub fn read_checkpoint(store: &mut Store, binding: &str, root_id: &str) -> Result<Option<String>, Error> {
     validate_binding(binding, root_id)?;
-    store.snapshot(|ops| Ok(get_checkpoint(ops, binding, root_id)))?
+    store.snapshot(|ops| Ok(get_checkpoint(ops, binding, root_id).map(|value| value.map(|value| value.sealed))))?
+}
+
+/// The stored version and location of one file in a completed inventory.
+pub struct InventoryFile {
+    pub size: u64,
+    pub etag: String,
+    pub quickxor: [u8; 20],
+    pub parent_id: String,
+    /// Authenticate this checkpoint against the binding before using the file metadata.
+    pub sealed_checkpoint: String,
+}
+
+impl std::fmt::Debug for InventoryFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InventoryFile").field("size", &self.size).finish_non_exhaustive()
+    }
+}
+
+/// Read one file beneath the selected folder or drive root in a completed,
+/// bound inventory. The version, ancestry and checkpoint share a snapshot.
+pub fn inspect_file(
+    store: &mut Store,
+    binding: &str,
+    root_id: &str,
+    folder_id: &str,
+    item_id: &str,
+) -> Result<InventoryFile, Error> {
+    validate_binding(binding, root_id)?;
+    store.snapshot(|ops| Ok(inspect_file_in_snapshot(ops, binding, root_id, folder_id, item_id)))?
+}
+
+fn inspect_file_in_snapshot(
+    ops: &Ops<'_>,
+    binding: &str,
+    root_id: &str,
+    folder_id: &str,
+    item_id: &str,
+) -> Result<InventoryFile, Error> {
+    let checkpoint = get_checkpoint(ops, binding, root_id)?
+        .filter(|checkpoint| checkpoint.complete)
+        .ok_or(Blocked::InventoryIncomplete)?;
+    if folder_id != root_id
+        && (folder_id.is_empty() || !ops.get_item(folder_id)?.is_some_and(|row| row.kind == Kind::Folder))
+    {
+        return Err(Blocked::InventoryFolderMissing.into());
+    }
+    let row = ops
+        .get_item(item_id)?
+        .filter(|row| !row.id.is_empty() && row.kind == Kind::File)
+        .ok_or(Blocked::InventoryFileMissing)?;
+    let parent_id = row.parent_id.filter(|id| !id.is_empty()).ok_or(Blocked::UnresolvedParents)?;
+    verify_file_ancestry(ops, root_id, folder_id, &parent_id)?;
+    let size = u64::try_from(row.size).map_err(|_| Blocked::InventoryFileVersion)?;
+    let etag = row.etag.filter(|tag| !tag.is_empty()).ok_or(Blocked::InventoryFileVersion)?;
+    let quickxor = row.qxh.ok_or(Blocked::InventoryFileVersion)?;
+    Ok(InventoryFile { size, etag, quickxor, parent_id, sealed_checkpoint: checkpoint.sealed })
+}
+
+fn verify_file_ancestry(ops: &Ops<'_>, root_id: &str, folder_id: &str, parent_id: &str) -> Result<(), Error> {
+    let mut current = parent_id.to_owned();
+    let mut anchor = current.clone();
+    let mut distance = 0usize;
+    let mut window = 1usize;
+    let mut inside = folder_id == root_id;
+    while current != root_id {
+        inside |= current == folder_id;
+        if ops.item_state(&current)? != ItemState::Included {
+            return Err(Blocked::UnresolvedParents.into());
+        }
+        current = ops
+            .get_item(&current)?
+            .filter(|row| row.kind == Kind::Folder && !row.name.is_empty())
+            .and_then(|row| row.parent_id)
+            .filter(|parent| !parent.is_empty())
+            .ok_or(Blocked::UnresolvedParents)?;
+
+        // Brent's cycle detection keeps one anchor while checking each edge
+        // on the way to the root, including those above the selected folder.
+        distance += 1;
+        if current == anchor {
+            return Err(Blocked::UnresolvedParents.into());
+        }
+        if distance == window {
+            anchor.clone_from(&current);
+            window = window.saturating_mul(2);
+            distance = 0;
+        }
+    }
+    if !inside {
+        return Err(Blocked::InventoryFileOutsideFolder.into());
+    }
+    Ok(())
 }
 
 /// Apply a guarded page and replace its checkpoint in one durable transaction.
@@ -266,7 +373,7 @@ pub fn apply_checkpointed_page(
     }
 
     store.try_write_durable(|ops| {
-        if get_checkpoint(ops, binding, root_id)?.as_deref() != expected {
+        if get_checkpoint(ops, binding, root_id)?.as_ref().map(|checkpoint| checkpoint.sealed.as_str()) != expected {
             return Err(Blocked::CheckpointChanged.into());
         }
         let mut tally = Tally::default();
