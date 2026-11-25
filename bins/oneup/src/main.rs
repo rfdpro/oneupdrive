@@ -31,6 +31,7 @@ mod find;
 mod hooks_cmd;
 mod migrate;
 mod netcmd;
+mod org_check;
 mod pair;
 mod rules;
 mod settings;
@@ -759,6 +760,9 @@ enum Cmd {
     /// inside a temporary folder that is removed afterwards
     #[command(hide = true)]
     CloudCheck,
+    /// Developers only: check Microsoft 365 sign-in and Graph metadata
+    #[command(hide = true)]
+    OrgCheck(org_check::Args),
     /// Developers only: change the test account's OneDrive directly (as
     /// another device would), to try `sync` in the cloud-to-PC direction
     #[command(hide = true, subcommand)]
@@ -1776,6 +1780,10 @@ async fn run() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| level.into()))
         .with_writer(std::io::stderr)
         .init();
+
+    if matches!(cli.cmd, Cmd::OrgCheck(_)) && cli.data_dir.is_some() {
+        bail!("org-check does not use a data folder");
+    }
 
     if let Some(dir) = &cli.data_dir
         && oneup_app::vaultpair::is_child_dir(dir)
@@ -2816,6 +2824,7 @@ async fn run() -> Result<()> {
             }
             Ok(())
         }
+        Cmd::OrgCheck(args) => org_check::run(cli.client_id.as_deref(), args).await,
         Cmd::CloudCheck | Cmd::DevRemote(_) | Cmd::UploadBench { .. } => {
             let dir = data_dir(&cli)?;
             if test_account::load(&dir)?.is_none() {

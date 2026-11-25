@@ -9,6 +9,8 @@ use serde::de::DeserializeOwned;
 use crate::model::{DriveItem, ITEM_SELECT, Page};
 use crate::{Aimd, Auth, Error, Result};
 
+mod discovery;
+
 pub const GRAPH: &str = "https://graph.microsoft.com/v1.0";
 /// What OneUpDrive's HTTP clients call themselves.
 pub const USER_AGENT: &str = concat!("OneUpDrive/", env!("CARGO_PKG_VERSION"));
@@ -63,7 +65,7 @@ pub struct Graph {
     pub transferring: crate::throttle::Active,
     /// How long a download may receive nothing before it's abandoned.
     stall: Duration,
-    /// For [`Graph::download_version`], which must see the redirect.
+    /// For requests that must inspect redirects without following them.
     no_redirect: std::sync::OnceLock<reqwest::Client>,
     /// The largest upload fragment to send, in bytes (0: as the sizer
     /// chooses); set lower on a poor link.
@@ -151,6 +153,8 @@ struct Req<'a> {
     bytes: Option<&'a [u8]>,
     content_range: Option<String>,
     timeout: Option<Duration>,
+    /// Maximum decoded response bytes collected in memory.
+    response_limit: usize,
     /// Shown in errors instead of the URL (pre-authenticated URLs carry a
     /// session token and must never be logged). With a label, network
     /// errors are logged and returned without their URL too.
@@ -186,6 +190,7 @@ impl<'a> Req<'a> {
             bytes: None,
             content_range: None,
             timeout: None,
+            response_limit: usize::MAX,
             label: None,
             private: false,
             retry: true,
@@ -1083,11 +1088,17 @@ impl Graph {
             }
             if status == 401
                 && let Some(t) = &token
-                && attempt <= 2
             {
-                drop(permit);
-                self.auth.invalidate(t).await;
-                continue;
+                if self.auth.authority() != &crate::auth::AuthAuthority::Personal && claims_challenge(resp.headers()) {
+                    drop(permit);
+                    self.auth.invalidate(t).await;
+                    return Err(Error::ClaimsChallenge);
+                }
+                if attempt <= 2 {
+                    drop(permit);
+                    self.auth.invalidate(t).await;
+                    continue;
+                }
             }
             if retried(status) && req.retry {
                 drop(permit);
@@ -1100,23 +1111,24 @@ impl Graph {
             // A redirect asked not to be followed is an answer too.
             let answered = (200..300).contains(&status) || (req.no_redirect && (300..400).contains(&status));
             let body = if answered {
-                self.read_counted(resp).await
+                self.read_counted(resp, req.response_limit).await
             } else {
-                crate::error_body_counted(resp, Some(&|n| self.received(n))).await
+                crate::error_body_counted(resp, Some(&|n| self.received(n))).await.map_err(Error::from)
             };
-            let body = match body.map_err(|e| req.plain(e)) {
+            let body = match body {
                 Ok(b) => b,
-                Err(e) if !req.retry => return Err(e.into()),
-                Err(e) if attempt == MAX_ATTEMPTS => {
+                Err(Error::Http(e)) if !req.retry => return Err(req.plain(e).into()),
+                Err(Error::Http(e)) if attempt == MAX_ATTEMPTS => {
                     return Err(Error::TransportExhausted { attempts: attempt, source: e.without_url() });
                 }
-                Err(e) => {
+                Err(Error::Http(e)) => {
                     drop(permit);
                     self.stats.retries.fetch_add(1, Relaxed);
-                    tracing::warn!(error = %e, attempt, "body read failed; retrying");
+                    tracing::warn!(error = %req.plain(e), attempt, "body read failed; retrying");
                     tokio::time::sleep(backoff(attempt)).await;
                     continue;
                 }
+                Err(e) => return Err(e),
             };
             drop(permit);
             measure.location = location;
@@ -1135,10 +1147,16 @@ impl Graph {
 
     /// A response's body, each chunk counted in `NetStats::bytes` as it
     /// arrives.
-    async fn read_counted(&self, mut resp: reqwest::Response) -> reqwest::Result<Vec<u8>> {
+    async fn read_counted(&self, mut resp: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+        if resp.content_length().is_some_and(|len| len > limit as u64) {
+            return Err(Error::ResponseTooLarge);
+        }
         let mut body = Vec::new();
         while let Some(chunk) = resp.chunk().await? {
             self.received(chunk.len() as u64);
+            if chunk.len() > limit - body.len() {
+                return Err(Error::ResponseTooLarge);
+            }
             body.extend_from_slice(&chunk);
         }
         Ok(body)
@@ -1559,6 +1577,19 @@ fn next_expected(status: &serde_json::Value) -> Option<u64> {
 /// An integer header value (e.g. `Retry-After: 30`, `RateLimit-Remaining: 12`).
 fn header_u64(h: &reqwest::header::HeaderMap, name: &str) -> Option<u64> {
     h.get(name)?.to_str().ok()?.trim().parse().ok()
+}
+
+fn claims_challenge(headers: &reqwest::header::HeaderMap) -> bool {
+    headers.get_all(reqwest::header::WWW_AUTHENTICATE).iter().any(|value| {
+        let Some((scheme, params)) = value.to_str().ok().and_then(|value| value.split_once(' ')) else {
+            return false;
+        };
+        scheme.eq_ignore_ascii_case("Bearer")
+            && params.split(',').filter_map(|p| p.split_once('=')).any(|(key, value)| {
+                key.trim().eq_ignore_ascii_case("error")
+                    && matches!(value.trim(), "\"insufficient_claims\"" | "insufficient_claims")
+            })
+    })
 }
 
 /// Server errors worth sending again. Not 507: the drive has no room
@@ -2240,7 +2271,7 @@ Content-Length: 50000000
     /// A loopback server answering each request (one per connection, read
     /// whole first) with the next of `answers`, the last one again after
     /// that, and keeping each request as text (request line, headers, body).
-    async fn serve_capture(answers: Vec<String>) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    pub(super) async fn serve_capture(answers: Vec<String>) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", l.local_addr().unwrap());
@@ -2287,11 +2318,23 @@ Content-Length: 50000000
         Graph { base: base.into(), ..Graph::new(reqwest::Client::new(), auth, crate::Aimd::new(1, 1)) }
     }
 
-    fn answer(status: &str, body: &str) -> String {
+    pub(super) fn answer(status: &str, body: &str) -> String {
         format!(
             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
+    }
+
+    #[tokio::test]
+    async fn a_response_limit_stops_a_chunked_body_without_retrying() {
+        let answer =
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\n12345\r\n0\r\n\r\n";
+        let (base, requests) = serve_capture(vec![answer.into()]).await;
+        let graph = signed_in(&base);
+        let req = Req { response_limit: 4, ..Req::new(reqwest::Method::GET, &base) };
+        assert!(matches!(graph.send(&req).await, Err(Error::ResponseTooLarge)));
+        assert_eq!(graph.stats.bytes.load(Relaxed), 5);
+        assert_eq!(requests.lock().unwrap().len(), 1);
     }
 
     /// How a batched pair of answers (the item, its permissions) is read:

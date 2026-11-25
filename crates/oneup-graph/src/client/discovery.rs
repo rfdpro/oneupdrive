@@ -1,0 +1,424 @@
+//! Read-only discovery and inventory for explicitly addressed drives and sites.
+
+use serde::de::DeserializeOwned;
+use url::Url;
+
+use super::{Graph, PAGE_SIZE, Req, encode_segment};
+use crate::model::{CollectionPage, Drive, DriveItem, ITEM_SELECT, Page, Site};
+use crate::{Error, Result};
+
+const DRIVE_SELECT: &str = "id,driveType,name,webUrl,owner";
+const CHILD_SELECT: &str = "id,name,size,folder";
+const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(serde::Deserialize)]
+struct InventoryPage {
+    #[serde(flatten)]
+    items: CollectionPage<DriveItem>,
+    #[serde(rename = "@odata.deltaLink")]
+    delta_link: Option<String>,
+}
+
+impl Graph {
+    /// List the signed-in organizational user's provisioned drives.
+    pub async fn organizational_drives_page(&self, next: Option<&str>) -> Result<CollectionPage<Drive>> {
+        let first = format!("{}/me/drives?$select={DRIVE_SELECT}", self.base);
+        self.discovery_get(&first, next, "organizational drive listing").await
+    }
+
+    /// Metadata for the drive with this Graph drive ID.
+    pub async fn drive_by_id(&self, drive_id: &str) -> Result<Drive> {
+        let drive = self.discovery_drive_url(drive_id)?;
+        self.discovery_get(&format!("{drive}?$select={DRIVE_SELECT}"), None, "drive lookup").await
+    }
+
+    /// Root folder of the specified drive.
+    pub async fn drive_root(&self, drive_id: &str) -> Result<DriveItem> {
+        let drive = self.discovery_drive_url(drive_id)?;
+        self.discovery_get(&format!("{drive}/root?$select={ITEM_SELECT}"), None, "drive root lookup").await
+    }
+
+    /// A page of children in this drive. Pass the previous page's next link to continue.
+    pub async fn drive_children_page(
+        &self,
+        drive_id: &str,
+        folder_id: &str,
+        next: Option<&str>,
+    ) -> Result<CollectionPage<DriveItem>> {
+        let drive = self.discovery_drive_url(drive_id)?;
+        let folder = discovery_id(folder_id)?;
+        let first = format!("{drive}/items/{folder}/children?$top=200&$select={CHILD_SELECT}");
+        self.discovery_get(&first, next, "drive folder listing").await
+    }
+
+    /// A page of drive-root delta for inventory. A continuation comes from this drive's
+    /// previous page or completed inventory round.
+    pub async fn drive_root_delta_page(&self, drive_id: &str, next: Option<&str>) -> Result<Page> {
+        let drive = self.discovery_drive_url(drive_id)?;
+        let first = format!("{drive}/root/delta?$top={PAGE_SIZE}&$select={ITEM_SELECT}");
+        let page: InventoryPage = self.discovery_get(&first, next, "drive inventory").await?;
+        let first = discovery_url(&first)?;
+        for link in page.items.next_link.iter().chain(&page.delta_link) {
+            discovery_continuation(&first, link)?;
+        }
+        Ok(Page { value: page.items.value, next_link: page.items.next_link, delta_link: page.delta_link })
+    }
+
+    /// Look up a SharePoint site using its Graph site ID.
+    pub async fn site_by_id(&self, site_id: &str) -> Result<Site> {
+        let site = discovery_id(site_id)?;
+        self.discovery_get(&format!("{}/sites/{site}", self.base), None, "SharePoint site lookup").await
+    }
+
+    /// Resolve the HTTPS address of a SharePoint site via Graph.
+    pub async fn site_by_url(&self, site_url: &str) -> Result<Site> {
+        let url = Url::parse(site_url).map_err(|_| Error::Invalid("expected an HTTPS SharePoint site URL"))?;
+        let host = url.domain().filter(|_| {
+            url.scheme() == "https"
+                && url.port().is_none()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+        });
+        let host = host.ok_or(Error::Invalid("expected an HTTPS SharePoint site URL"))?;
+        let path = url.path().trim_end_matches('/');
+        let address = if path.is_empty() { host.to_string() } else { format!("{host}:{path}") };
+        let request = format!("{}/sites/{address}", self.base);
+        self.discovery_get(&request, None, "SharePoint site lookup").await
+    }
+
+    /// Search for sites the signed-in organizational user can access.
+    pub async fn search_sites_page(&self, query: &str, next: Option<&str>) -> Result<CollectionPage<Site>> {
+        if query.trim().is_empty() {
+            return Err(Error::Invalid("enter a SharePoint site search term"));
+        }
+        let query = encode_segment(query);
+        self.discovery_get(&format!("{}/sites?search={query}", self.base), next, "SharePoint site search").await
+    }
+
+    /// List the document-library drives of a SharePoint site.
+    pub async fn site_drives_page(&self, site_id: &str, next: Option<&str>) -> Result<CollectionPage<Drive>> {
+        let site = discovery_id(site_id)?;
+        let first = format!("{}/sites/{site}/drives?$select={DRIVE_SELECT}", self.base);
+        self.discovery_get(&first, next, "SharePoint library listing").await
+    }
+
+    fn discovery_drive_url(&self, drive_id: &str) -> Result<String> {
+        Ok(format!("{}/drives/{}", self.base, discovery_id(drive_id)?))
+    }
+
+    async fn discovery_get<T: DeserializeOwned>(
+        &self,
+        first: &str,
+        next: Option<&str>,
+        label: &'static str,
+    ) -> Result<T> {
+        let first = discovery_url(first)?;
+        let url = match next {
+            Some(next) => discovery_continuation(&first, next)?,
+            None => first,
+        };
+        let req = Req {
+            label: Some(label),
+            private: true,
+            no_redirect: true,
+            response_limit: MAX_PAGE_BYTES,
+            ..Req::new(reqwest::Method::GET, url.as_str())
+        };
+        let (status, body) = self.send(&req).await?;
+        if (300..400).contains(&status) {
+            return Err(Error::refused(status, label, String::new()));
+        }
+        Ok(serde_json::from_slice(&body)?)
+    }
+}
+
+fn discovery_url(url: &str) -> Result<Url> {
+    Url::parse(url).map_err(|_| Error::Invalid("invalid Graph discovery URL"))
+}
+
+fn discovery_continuation(first: &Url, next: &str) -> Result<Url> {
+    let next = discovery_url(next)?;
+    // The continuation's query is opaque. Its destination must be the same Graph
+    // origin and collection before we send a bearer token or save a delta link.
+    if next.origin() != first.origin()
+        || !next.username().is_empty()
+        || next.password().is_some()
+        || next.fragment().is_some()
+        || !same_collection(first, &next)
+    {
+        return Err(Error::Invalid("Graph continuation is outside the requested collection"));
+    }
+    Ok(next)
+}
+
+fn same_collection(first: &Url, next: &Url) -> bool {
+    if first.path() == next.path() {
+        return true;
+    }
+    // Graph may leave path characters unescaped in links it constructs.
+    match (first.path_segments(), next.path_segments()) {
+        (Some(a), Some(b)) => a.map(decoded_segment).eq(b.map(decoded_segment)),
+        _ => false,
+    }
+}
+
+fn decoded_segment(mut segment: &str) -> Option<Vec<u8>> {
+    let mut decoded = Vec::with_capacity(segment.len());
+    while let Some((plain, escape)) = segment.split_once('%') {
+        decoded.extend_from_slice(plain.as_bytes());
+        let code = escape.get(..2).filter(|code| code.bytes().all(|byte| byte.is_ascii_hexdigit()))?;
+        decoded.push(u8::from_str_radix(code, 16).ok()?);
+        segment = &escape[2..];
+    }
+    decoded.extend_from_slice(segment.as_bytes());
+    Some(decoded)
+}
+
+fn discovery_id(id: &str) -> Result<String> {
+    if matches!(id, "" | "." | "..") {
+        return Err(Error::Invalid("expected a Graph resource ID"));
+    }
+    Ok(encode_segment(id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DriveKind;
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
+
+    struct Reply {
+        path: String,
+        status: &'static str,
+        headers: String,
+        body: String,
+    }
+
+    impl Reply {
+        fn json(path: impl Into<String>, body: serde_json::Value) -> Self {
+            Self { path: path.into(), status: "200 OK", headers: String::new(), body: body.to_string() }
+        }
+    }
+
+    async fn fixture(replies: impl FnOnce(&str) -> Vec<Reply>) -> (Graph, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1.0", listener.local_addr().unwrap());
+        let replies = replies(&base);
+        let server = tokio::spawn(async move {
+            for reply in replies {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut request = String::new();
+                while !request.ends_with("\r\n\r\n") && socket.read_line(&mut request).await.unwrap() != 0 {}
+                let expected = format!("GET /v1.0{} HTTP/1.1", reply.path);
+                let response = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n{}",
+                    reply.status,
+                    reply.body.len(),
+                    reply.headers,
+                    reply.body
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                assert_eq!(request.lines().next(), Some(expected.as_str()));
+                assert!(request.lines().any(|line| line == "authorization: Bearer t"));
+                assert!(!request.lines().any(|line| line.to_ascii_lowercase().starts_with("prefer:")));
+            }
+        });
+        (Graph::for_tests(&base, 1).await, server)
+    }
+
+    #[tokio::test]
+    async fn work_drive_reads_use_explicit_ids_and_leave_personal_routing_intact() {
+        let (graph, server) = fixture(|base| {
+            let after = "/drives/b!abc/items/root%2fid/children?$skiptoken=%2B%2F%3D";
+            let own_next = "/me/drives?$skiptoken=own-page-2";
+            vec![
+                Reply::json("/me/drive?$select=id,driveType,owner", json!({"id":"mine", "driveType":"personal"})),
+                Reply::json(
+                    format!("/me/drives?$select={DRIVE_SELECT}"),
+                    json!({"value":[{"id":"b!abc", "name":"My drive", "driveType":"business"}], "@odata.nextLink":format!("{base}{own_next}")}),
+                ),
+                Reply::json(own_next, json!({"value":[{"id":"future-drive-type", "driveType":"newType"}]})),
+                Reply::json(
+                    format!("/drives/b%21abc?$select={DRIVE_SELECT}"),
+                    json!({"id":"b!abc", "name":"My drive", "driveType":"business"}),
+                ),
+                Reply::json(format!("/drives/b%21abc/root?$select={ITEM_SELECT}"), json!({"id":"root/id", "root":{}})),
+                Reply::json(
+                    format!("/drives/b%21abc/items/root%2Fid/children?$top=200&$select={CHILD_SELECT}"),
+                    json!({"value":[{"id":"folder", "folder":{}}], "@odata.nextLink":format!("{base}{after}")}),
+                ),
+                Reply::json(after, json!({"value":[{"id":"file", "size":42}]})),
+            ]
+        })
+        .await;
+        assert_eq!(graph.drive().await.unwrap().kind(), DriveKind::Personal);
+        let own_first = graph.organizational_drives_page(None).await.unwrap();
+        assert_eq!(own_first.value[0].kind(), DriveKind::Business);
+        let own_next = graph.organizational_drives_page(own_first.next_link.as_deref()).await.unwrap();
+        assert_eq!(own_next.value[0].kind(), DriveKind::Unknown);
+        let drive = graph.drive_by_id("b!abc").await.unwrap();
+        assert_eq!(drive.kind(), DriveKind::Business);
+        assert_eq!(drive.name.as_deref(), Some("My drive"));
+        let root = graph.drive_root(&drive.id).await.unwrap();
+        assert_eq!(root.id, "root/id");
+        let first = graph.drive_children_page(&drive.id, &root.id, None).await.unwrap();
+        assert!(first.value[0].folder.is_some());
+        let next = graph.drive_children_page(&drive.id, &root.id, first.next_link.as_deref()).await.unwrap();
+        assert_eq!(next.value[0].size, Some(42));
+        assert!(next.next_link.is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sharepoint_sites_resolve_search_and_page_through_libraries() {
+        let site_url = "https://contoso.sharepoint.com/sites/Research%20%26%20Dev";
+        let site_id = "contoso.sharepoint.com,collection-id,site-id";
+        let site_path = "/sites/contoso.sharepoint.com%2Ccollection-id%2Csite-id";
+        let (graph, server) = fixture(|base| {
+            let site = json!({"id":site_id, "displayName":"Research & Dev", "webUrl":site_url});
+            let search_next = "/sites?search=Research&$skiptoken=site%3D1";
+            let drive_next = format!("{site_path}/drives?$skiptoken=library%3D1");
+            vec![
+                Reply::json("/sites/contoso.sharepoint.com:/sites/Research%20%26%20Dev", site.clone()),
+                Reply::json("/sites/contoso.sharepoint.com", json!({"id":"root-site"})),
+                Reply::json(site_path, site.clone()),
+                Reply::json(
+                    "/sites?search=Research%20%26%20Dev",
+                    json!({"value":[site], "@odata.nextLink":format!("{base}{search_next}")}),
+                ),
+                Reply::json(search_next, json!({"value":[{"id":"next-site"}]})),
+                Reply::json(
+                    format!("{site_path}/drives?$select={DRIVE_SELECT}"),
+                    json!({"value":[{"id":"b!a", "driveType":"documentLibrary", "name":"Documents", "webUrl":format!("{site_url}/Documents")}], "@odata.nextLink":format!("{base}{drive_next}")}),
+                ),
+                Reply::json(drive_next, json!({"value":[{"id":"b!b", "driveType":"documentLibrary", "name":"Records"}]})),
+            ]
+        })
+        .await;
+        let resolved = graph.site_by_url(&format!("{site_url}/")).await.unwrap();
+        assert_eq!(resolved.id, site_id);
+        assert_eq!(resolved.web_url.as_deref(), Some(site_url));
+        let root = graph.site_by_url("https://contoso.sharepoint.com/").await.unwrap();
+        assert_eq!(root.id, "root-site");
+        assert_eq!(graph.site_by_id(site_id).await.unwrap(), resolved);
+        let first = graph.search_sites_page("Research & Dev", None).await.unwrap();
+        assert_eq!(first.value, [resolved]);
+        let next = graph.search_sites_page("Research & Dev", first.next_link.as_deref()).await.unwrap();
+        assert_eq!(next.value[0].id, "next-site");
+        assert!(next.next_link.is_none());
+        let first = graph.site_drives_page(site_id, None).await.unwrap();
+        assert_eq!(first.value[0].kind(), DriveKind::DocumentLibrary);
+        assert_eq!(first.value[0].name.as_deref(), Some("Documents"));
+        let next = graph.site_drives_page(site_id, first.next_link.as_deref()).await.unwrap();
+        assert_eq!(next.value[0].id, "b!b");
+        assert_eq!(next.value[0].kind(), DriveKind::DocumentLibrary);
+        assert!(next.next_link.is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn root_inventory_preserves_pages_and_stops_on_expiry_or_missing_items() {
+        let (graph, server) = fixture(|base| {
+            let after = "/drives/b%21abc/root/delta?$skiptoken=page-2";
+            let cursor = "/drives/b%21abc/root/delta?token=complete";
+            vec![
+                Reply::json(
+                    format!("/drives/b%21abc/root/delta?$top={PAGE_SIZE}&$select={ITEM_SELECT}"),
+                    json!({"value":[{"id":"first"}], "@odata.nextLink":format!("{base}{after}")}),
+                ),
+                Reply::json(after, json!({"value":[{"id":"second"}], "@odata.deltaLink":format!("{base}{cursor}")})),
+                Reply { status: "410 Gone", ..Reply::json(cursor, json!({"error":{"code":"resyncRequired"}})) },
+                Reply::json(cursor, json!({"@odata.deltaLink":format!("{base}{cursor}")})),
+            ]
+        })
+        .await;
+        let first = graph.drive_root_delta_page("b!abc", None).await.unwrap();
+        assert_eq!(first.value[0].id, "first");
+        assert!(first.delta_link.is_none());
+        let next = graph.drive_root_delta_page("b!abc", first.next_link.as_deref()).await.unwrap();
+        assert_eq!(next.value[0].id, "second");
+        assert!(next.next_link.is_none());
+        let other_drive = graph.drive_root_delta_page("b!other", next.delta_link.as_deref()).await.unwrap_err();
+        assert!(matches!(other_drive, Error::Invalid(_)));
+        let expired = graph.drive_root_delta_page("b!abc", next.delta_link.as_deref()).await.unwrap_err();
+        assert_eq!(expired.status(), Some(410));
+        let missing = graph.drive_root_delta_page("b!abc", next.delta_link.as_deref()).await.unwrap_err();
+        assert!(matches!(missing, Error::Json(_)));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn discovery_rejects_external_continuations_and_redirects() {
+        let (other_origin, other_requests) =
+            super::super::tests::serve_capture(vec![super::super::tests::answer("200 OK", r#"{"value":[]}"#)]).await;
+        let outside = format!("{other_origin}/v1.0/sites?$skiptoken=opaque");
+        let (graph, server) = fixture(|_| {
+            vec![
+                Reply::json("/sites?search=test", json!({"value":[], "@odata.nextLink":outside})),
+                Reply {
+                    status: "302 Found",
+                    headers: format!("Location: {outside}\r\n"),
+                    ..Reply::json("/sites?search=test", json!({}))
+                },
+            ]
+        })
+        .await;
+        let page = graph.search_sites_page("test", None).await.unwrap();
+        assert!(matches!(graph.search_sites_page("test", page.next_link.as_deref()).await, Err(Error::Invalid(_))));
+        let provisioning_route = format!("{}/me/drive", graph.base);
+        assert!(matches!(graph.organizational_drives_page(Some(&provisioning_route)).await, Err(Error::Invalid(_))));
+        assert_eq!(graph.search_sites_page("test", None).await.unwrap_err().status(), Some(302));
+        assert!(other_requests.lock().unwrap().is_empty());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn organizational_claims_challenges_stop_before_refresh_and_keep_details_private() {
+        let (mut graph, server) = fixture(|_| {
+            vec![Reply {
+                status: "401 Unauthorized",
+                headers: concat!(
+                    "WWW-Authenticate: Basic realm=\"first\"\r\n",
+                    "WWW-Authenticate: Bearer realm=\"\", error=\"insufficient_claims\", claims=\"header-detail\"\r\n"
+                )
+                .into(),
+                ..Reply::json(format!("/me/drives?$select={DRIVE_SELECT}"), json!({"error":{"message":"body-detail"}}))
+            }]
+        })
+        .await;
+        let store = crate::DpapiFileStore::new(std::env::temp_dir().join("oneup-graph-test-none.dpapi"));
+        let auth = crate::Auth::new_with_authority(
+            "x".into(),
+            "s",
+            Box::new(store),
+            crate::auth::AuthAuthority::Organizations,
+        )
+        .unwrap();
+        auth.set_access_for_tests("t").await;
+        graph.auth = std::sync::Arc::new(auth);
+        let refused = graph.organizational_drives_page(None).await.unwrap_err();
+        assert_eq!(refused.status(), Some(401));
+        let diagnostic = format!("{refused} {refused:?}");
+        assert!(matches!(refused, Error::ClaimsChallenge));
+        assert!(diagnostic.contains("requires additional sign-in claims"));
+        assert!(!diagnostic.contains("header-detail"));
+        assert!(!diagnostic.contains("body-detail"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn discovery_rejects_an_oversized_page_before_collecting_it() {
+        let oversized = MAX_PAGE_BYTES + 1;
+        let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {oversized}\r\nConnection: close\r\n\r\n");
+        let (base, requests) = super::super::tests::serve_capture(vec![answer]).await;
+        let graph = Graph::for_tests(&format!("{base}/v1.0"), 1).await;
+        assert!(matches!(graph.organizational_drives_page(None).await, Err(Error::ResponseTooLarge)));
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+}

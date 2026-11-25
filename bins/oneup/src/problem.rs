@@ -186,14 +186,14 @@ fn graph_kind(g: &oneup_graph::Error) -> Option<Kind> {
     match g {
         _ if g.is_connection_failure() => Some(Kind::Offline),
         G::Http(_) => Some(Kind::OneDrive),
-        G::Auth(_) | G::NotSignedIn => Some(Kind::SignIn),
+        G::Auth(_) | G::NotSignedIn | G::ClaimsChallenge => Some(Kind::SignIn),
         G::Status { status: 401, .. } => Some(Kind::SignIn),
         G::Status { status: 507, .. } => Some(Kind::CloudFull),
         G::Status { body, .. } if body.contains("quotaLimitReached") || body.contains("insufficientStorage") => {
             Some(Kind::CloudFull)
         }
         G::Status { status, .. } if *status == 429 || *status >= 500 => Some(Kind::OneDrive),
-        G::Exhausted(_) => Some(Kind::OneDrive),
+        G::Exhausted(_) | G::ResponseTooLarge => Some(Kind::OneDrive),
         G::Local(io) => io_kind(io),
         _ => None,
     }

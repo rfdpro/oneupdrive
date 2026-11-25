@@ -94,6 +94,11 @@ pub fn apply(ops: &Ops<'_>, rules: &ExcludeSet, mode: Mode, item: &DriveItem, t:
         t.deleted += 1;
         return Ok(());
     }
+    apply_live(ops, rules, mode, item, t)
+}
+
+/// Ingests the metadata of a live item without issuing deletion evidence.
+pub(crate) fn apply_live(ops: &Ops<'_>, rules: &ExcludeSet, mode: Mode, item: &DriveItem, t: &mut Tally) -> Result<()> {
     let Some(row) = to_row(item) else {
         t.ignored += 1;
         return Ok(());

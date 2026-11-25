@@ -154,6 +154,32 @@ mod tests {
     }
 
     #[test]
+    fn the_data_folder_lock_excludes_another_process() {
+        const FIXTURE: &str = "ONEUP_TEST_DATA_FOLDER_LOCK_FIXTURE";
+        const PREFIX: &str = "oneup-lock-process-";
+        if let Some(dir) = std::env::var_os(FIXTURE) {
+            let dir = Path::new(&dir).canonicalize().unwrap();
+            assert_eq!(dir.parent(), Some(std::env::temp_dir().canonicalize().unwrap().as_path()));
+            assert!(dir.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with(PREFIX)));
+            let Err(error) = DirLock::acquire(&dir.join("account-a")) else {
+                panic!("another process opened the held data folder");
+            };
+            assert!(error.to_string().contains("another OneUpDrive process"));
+            assert!(DirLock::acquire(&dir.join("account-b")).is_ok());
+            return;
+        }
+        let fixture = tempfile::Builder::new().prefix(PREFIX).tempdir().unwrap();
+        let _lock = DirLock::acquire(&fixture.path().join("account-a")).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "setup::tests::the_data_folder_lock_excludes_another_process"])
+            .env(FIXTURE, fixture.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}");
+    }
+
+    #[test]
     fn presets_map_to_rules() {
         assert!(preset_rules("dev").is_some() && preset_rules("none").is_some());
         assert!(preset_rules("everything").is_none());

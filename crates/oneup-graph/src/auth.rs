@@ -1,4 +1,4 @@
-//! Sign-in and token management for personal Microsoft accounts.
+//! Sign-in and token management for Microsoft accounts.
 //!
 //! Interactive sign-in uses the authorization-code flow with PKCE and a
 //! loopback redirect (RFC 8252). The refresh token is persisted through a
@@ -6,6 +6,7 @@
 //! Windows user. Access tokens live only in memory.
 
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -16,7 +17,55 @@ use tokio::sync::Mutex;
 
 use crate::{Error, Result};
 
-const AUTHORITY: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0";
+const ENTRA_HOST: &str = "https://login.microsoftonline.com";
+const CONSUMER_TENANT: &str = "9188040d-6c67-4c5b-b112-36a304b66dad";
+
+/// An organizational Entra tenant's immutable GUID in hyphenated form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TenantId(String);
+
+impl FromStr for TenantId {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        if value.len() != 36
+            || !value.bytes().enumerate().all(|(i, byte)| match i {
+                8 | 13 | 18 | 23 => byte == b'-',
+                _ => byte.is_ascii_hexdigit(),
+            })
+            || value.eq_ignore_ascii_case(CONSUMER_TENANT)
+            || value == "00000000-0000-0000-0000-000000000000"
+        {
+            return Err(Error::Invalid("Enter the organizational tenant ID as a GUID."));
+        }
+        Ok(Self(value.to_ascii_lowercase()))
+    }
+}
+
+impl std::fmt::Display for TenantId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Which Microsoft account authority issues and refreshes a public-client token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthAuthority {
+    Personal,
+    Organizations,
+    Tenant(TenantId),
+}
+
+impl AuthAuthority {
+    fn oauth_endpoint(&self) -> String {
+        let tenant = match self {
+            Self::Personal => "consumers",
+            Self::Organizations => "organizations",
+            Self::Tenant(tenant) => tenant.0.as_str(),
+        };
+        format!("{ENTRA_HOST}/{tenant}/oauth2/v2.0")
+    }
+}
 
 /// Read-only by construction: this scope cannot modify OneDrive.
 pub const READ_ONLY_SCOPE: &str = "Files.Read offline_access";
@@ -38,6 +87,27 @@ pub trait TokenStore: Send + Sync {
     /// Remembers whether the sign-in service refused the stored token, for
     /// what shows the sign-in state without asking the service.
     fn note_refused(&self, _refused: bool) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Keeps the refresh token for this process only.
+#[derive(Default)]
+pub struct EphemeralTokenStore(std::sync::Mutex<Option<String>>);
+
+impl TokenStore for EphemeralTokenStore {
+    fn load(&self) -> Result<Option<String>> {
+        Ok(self.0.lock().map_err(|_| Error::Auth("temporary token store unavailable".into()))?.clone())
+    }
+
+    fn save(&self, refresh_token: &str) -> Result<()> {
+        *self.0.lock().map_err(|_| Error::Auth("temporary token store unavailable".into()))? =
+            Some(refresh_token.to_owned());
+        Ok(())
+    }
+
+    fn clear(&self) -> Result<()> {
+        *self.0.lock().map_err(|_| Error::Auth("temporary token store unavailable".into()))? = None;
         Ok(())
     }
 }
@@ -140,11 +210,18 @@ struct Access {
     refresh_at: Instant,
 }
 
+enum Grant<'a> {
+    Refresh(&'a str),
+    Code { code: &'a str, redirect: &'a str, verifier: &'a str },
+}
+
 pub struct Auth {
     http: reqwest::Client,
     client_id: String,
     scope: String,
     store: Box<dyn TokenStore>,
+    authority: AuthAuthority,
+    oauth_endpoint: String,
     /// Serialises refreshes so concurrent requests don't stampede the token endpoint.
     access: Mutex<Option<Access>>,
     /// Until when the token endpoint asked us to wait ([`Auth::retry_after`]).
@@ -170,6 +247,40 @@ fn refusal(status: u16, body: &[u8]) -> Error {
     }
 }
 
+/// Organizational errors can contain usernames, redirect URLs or policy claims.
+/// Keep only known OAuth codes and discard the rest of the service response.
+fn organizational_refusal(status: u16, body: &[u8], refreshing: bool) -> Error {
+    if (400..500).contains(&status)
+        && status != 429
+        && let Ok(error) = serde_json::from_slice::<OAuthError>(body)
+    {
+        if refreshing && error.error == "invalid_grant" {
+            return Error::NotSignedIn;
+        }
+        return oauth_error(&error.error);
+    }
+    Error::refused(status, "the sign-in service", "request refused".into())
+}
+
+fn oauth_error(code: &str) -> Error {
+    let message = match code {
+        "access_denied" => "access denied",
+        "consent_required" => "consent required",
+        "interaction_required" | "login_required" => "interactive sign-in required",
+        "invalid_client" | "unauthorized_client" => "app registration refused",
+        "invalid_scope" => "permissions refused",
+        "invalid_grant" => "authorization expired or was refused",
+        _ => "the sign-in service refused the request",
+    };
+    Error::Auth(message.into())
+}
+
+fn oauth_http_builder() -> reqwest::ClientBuilder {
+    // A 307/308 could otherwise replay a code, verifier or refresh token to
+    // a different endpoint. The OAuth flow never needs an HTTP redirect here.
+    crate::client::http_builder().https_only(true).redirect(reqwest::redirect::Policy::none())
+}
+
 impl std::fmt::Debug for Auth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Auth").field("scope", &self.scope).finish_non_exhaustive()
@@ -178,11 +289,40 @@ impl std::fmt::Debug for Auth {
 
 impl Auth {
     pub fn new(http: reqwest::Client, client_id: String, scope: &str, store: Box<dyn TokenStore>) -> Self {
+        Self::with_client(http, client_id, scope, store, AuthAuthority::Personal)
+    }
+
+    /// Creates an auth session using one explicit authorization and token authority.
+    /// Callers must bind any persistent store to the authority and account.
+    pub fn new_with_authority(
+        client_id: String,
+        scope: &str,
+        store: Box<dyn TokenStore>,
+        authority: AuthAuthority,
+    ) -> Result<Self> {
+        let http = oauth_http_builder().build()?;
+        Ok(Self::with_client(http, client_id, scope, store, authority))
+    }
+
+    pub fn authority(&self) -> &AuthAuthority {
+        &self.authority
+    }
+
+    fn with_client(
+        http: reqwest::Client,
+        client_id: String,
+        scope: &str,
+        store: Box<dyn TokenStore>,
+        authority: AuthAuthority,
+    ) -> Self {
+        let oauth_endpoint = authority.oauth_endpoint();
         Self {
             http,
             client_id,
             scope: scope.to_string(),
             store,
+            authority,
+            oauth_endpoint,
             access: Mutex::new(None),
             retry_at: std::sync::Mutex::new(None),
         }
@@ -237,14 +377,7 @@ impl Auth {
                 format!("asked to wait {} s before the next request", wait.as_secs()),
             ));
         }
-        let answer = self
-            .token_request(&[
-                ("grant_type", "refresh_token"),
-                ("client_id", &self.client_id),
-                ("refresh_token", &rt),
-                ("scope", &self.scope),
-            ])
-            .await;
+        let answer = self.token_request(Grant::Refresh(&rt)).await;
         // Not if another process signed in meanwhile: that's a new token, and
         // the refusal was for the old one. Only a note: the error says it all.
         match &answer {
@@ -285,13 +418,13 @@ impl Auth {
     }
 
     fn accept(&self, t: TokenResponse) -> Result<Access> {
+        let refresh_at = Instant::now()
+            .checked_add(Duration::from_secs(t.expires_in.saturating_sub(300)))
+            .ok_or_else(|| Error::Auth("invalid access-token expiry".into()))?;
         if let Some(rt) = &t.refresh_token {
             self.store.save(rt)?;
         }
-        Ok(Access {
-            token: t.access_token,
-            refresh_at: Instant::now() + Duration::from_secs(t.expires_in.saturating_sub(300)),
-        })
+        Ok(Access { token: t.access_token, refresh_at })
     }
 
     /// How long the token endpoint asked to be left alone (`Retry-After`
@@ -301,21 +434,44 @@ impl Auth {
         until.map_or(Duration::ZERO, |t| t.saturating_duration_since(Instant::now()))
     }
 
-    async fn token_request(&self, form: &[(&str, &str)]) -> Result<TokenResponse> {
+    async fn token_request(&self, grant: Grant<'_>) -> Result<TokenResponse> {
+        let personal = self.authority == AuthAuthority::Personal;
+        let refreshing = matches!(grant, Grant::Refresh(_));
+        let mut form = vec![("client_id", self.client_id.as_str()), ("scope", self.scope.as_str())];
+        match grant {
+            Grant::Refresh(token) => form.extend([("grant_type", "refresh_token"), ("refresh_token", token)]),
+            Grant::Code { code, redirect, verifier } => form.extend([
+                ("grant_type", "authorization_code"),
+                ("code", code),
+                ("redirect_uri", redirect),
+                ("code_verifier", verifier),
+            ]),
+        }
         // A transport failure stays `Error::Http`: offline, not signed out.
-        let resp = self.http.post(format!("{AUTHORITY}/token")).form(form).send().await?;
+        let resp = self
+            .http
+            .post(format!("{}/token", self.oauth_endpoint))
+            .header(reqwest::header::CACHE_CONTROL, "no-store")
+            .form(&form)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
         if resp.status().is_success() {
             *self.retry_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            return Ok(resp.json().await?);
+            if personal {
+                return Ok(resp.json().await?);
+            }
+            return organizational_tokens(resp).await;
         }
         let status = resp.status().as_u16();
         let after = resp
             .headers()
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
-            .map(|s| Instant::now() + Duration::from_secs(s));
+            .and_then(|s| Instant::now().checked_add(Duration::from_secs(s)));
         *self.retry_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = after;
-        Err(refusal(status, &crate::error_body(resp).await?))
+        let body = crate::error_body(resp).await.map_err(reqwest::Error::without_url)?;
+        Err(if personal { refusal(status, &body) } else { organizational_refusal(status, &body, refreshing) })
     }
 
     /// Interactive sign-in in the default browser. `open_browser` receives
@@ -349,24 +505,16 @@ impl Auth {
         if choose_account {
             params.push(("prompt", "select_account"));
         }
-        let url = url::Url::parse_with_params(&format!("{AUTHORITY}/authorize"), &params)
-            .map_err(|e| Error::Auth(e.to_string()))?;
+        let url = url::Url::parse_with_params(&format!("{}/authorize", self.oauth_endpoint), &params)
+            .map_err(|_| Error::Auth("invalid sign-in URL".into()))?;
         open_browser(url.as_str());
 
-        let code = tokio::time::timeout(Duration::from_secs(600), accept_redirect(&listener, &state))
+        let personal = self.authority == AuthAuthority::Personal;
+        let code = tokio::time::timeout(Duration::from_secs(600), accept_redirect(&listener, &state, personal))
             .await
             .map_err(|_| Error::Auth("timed out waiting for the browser".into()))??;
 
-        let t = self
-            .token_request(&[
-                ("grant_type", "authorization_code"),
-                ("client_id", &self.client_id),
-                ("code", &code),
-                ("redirect_uri", &redirect),
-                ("code_verifier", &verifier),
-                ("scope", &self.scope),
-            ])
-            .await?;
+        let t = self.token_request(Grant::Code { code: &code, redirect: &redirect, verifier: &verifier }).await?;
         if t.refresh_token.is_none() {
             return Err(Error::Auth("no refresh token returned (is offline_access granted?)".into()));
         }
@@ -375,46 +523,261 @@ impl Auth {
     }
 }
 
+async fn organizational_tokens(mut response: reqwest::Response) -> Result<TokenResponse> {
+    const MAX_TOKEN_RESPONSE: usize = 128 * 1024;
+
+    let invalid = || Error::Auth("invalid token response".into());
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(reqwest::Error::without_url)? {
+        if chunk.len() > MAX_TOKEN_RESPONSE - body.len() {
+            return Err(invalid());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let tokens: TokenResponse = serde_json::from_slice(&body).map_err(|_| invalid())?;
+    if tokens.access_token.is_empty() || tokens.refresh_token.as_ref().is_some_and(String::is_empty) {
+        return Err(invalid());
+    }
+    Ok(tokens)
+}
+
 /// Waits for the browser's redirect and returns the authorization code.
-async fn accept_redirect(listener: &tokio::net::TcpListener, state: &str) -> Result<String> {
+async fn accept_redirect(listener: &tokio::net::TcpListener, state: &str, personal: bool) -> Result<String> {
     loop {
         let (mut sock, _) = listener.accept().await?;
-        let mut buf = vec![0u8; 16 * 1024];
-        let n = sock.read(&mut buf).await?;
-        let req = String::from_utf8_lossy(&buf[..n]);
-        let target = req.split_whitespace().nth(1).unwrap_or("/");
-        let Ok(u) = url::Url::parse(&format!("http://localhost{target}")) else { continue };
-        let q: std::collections::HashMap<String, String> = u.query_pairs().into_owned().collect();
-        if q.is_empty() {
-            let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
+        let Ok(Ok(request)) = tokio::time::timeout(Duration::from_secs(5), read_request(&mut sock)).await else {
             continue;
-        }
-        let ok = q.get("state").map(String::as_str) == Some(state) && q.contains_key("code");
-        let body = if ok {
-            "Signed in to OneUpDrive. You can close this tab."
+        };
+        let Some(result) = parse_redirect(&request, state, personal) else {
+            let _ =
+                sock.write_all(b"HTTP/1.1 404 Not Found\r\nCache-Control: no-store\r\nContent-Length: 0\r\n\r\n").await;
+            continue;
+        };
+        let body = if result.is_ok() {
+            "Return to OneUpDrive to finish signing in. You can close this tab."
         } else {
             "OneUpDrive sign-in failed. See the terminal for details."
         };
         let _ = sock
             .write_all(
-                format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}", body.len())
-                    .as_bytes(),
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ).as_bytes(),
             )
             .await;
-        if let Some(err) = q.get("error") {
-            return Err(Error::Auth(format!("{err} {}", q.get("error_description").cloned().unwrap_or_default())));
-        }
-        if q.get("state").map(String::as_str) != Some(state) {
-            return Err(Error::Auth("state mismatch; aborting (possible CSRF)".into()));
-        }
-        return q.get("code").cloned().ok_or_else(|| Error::Auth("no code in redirect".into()));
+        return result;
     }
+}
+
+async fn read_request(sock: &mut tokio::net::TcpStream) -> std::io::Result<Vec<u8>> {
+    let mut request = vec![0; 16 * 1024];
+    let mut used = 0;
+    while used < request.len() {
+        let n = sock.read(&mut request[used..]).await?;
+        if n == 0 {
+            break;
+        }
+        if request[used.saturating_sub(3)..used + n].windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+            let line_end = request[..used + n].iter().position(|&b| b == b'\n').unwrap_or(0);
+            request.truncate(line_end);
+            return Ok(request);
+        }
+        used += n;
+    }
+    Ok(Vec::new())
+}
+
+fn parse_redirect(request: &[u8], state: &str, personal: bool) -> Option<Result<String>> {
+    let mut parts = std::str::from_utf8(request).ok()?.split_ascii_whitespace();
+    if parts.next()? != "GET" {
+        return None;
+    }
+    let query = parts.next()?.strip_prefix("/?")?;
+    let mut params = std::collections::HashMap::new();
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        if params.insert(key, value).is_some() {
+            return None;
+        }
+    }
+    // Browser preflights and other local processes may reach this port. Only
+    // the current sign-in knows the state and may complete it (or cancel it).
+    if params.get("state")?.as_ref() != state {
+        return None;
+    }
+    Some(match (params.get("code"), params.get("error")) {
+        (Some(code), None) if !code.is_empty() => Ok(code.to_string()),
+        (None, Some(error)) if personal => {
+            let description = params.get("error_description").map_or("", |value| value.as_ref());
+            Err(Error::Auth(format!("{error} {description}")))
+        }
+        (None, Some(error)) => Err(oauth_error(error)),
+        _ => Err(Error::Auth("invalid sign-in redirect".into())),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+
+    const TENANT: &str = "11112222-3333-4444-aaaa-abcdef123456";
+
+    #[test]
+    fn authorities_use_only_the_fixed_microsoft_host_and_selected_tenant() {
+        let tenant: TenantId = TENANT.to_ascii_uppercase().parse().unwrap();
+        assert_eq!(tenant.to_string(), TENANT);
+        for (authority, segment) in [
+            (AuthAuthority::Personal, "consumers"),
+            (AuthAuthority::Organizations, "organizations"),
+            (AuthAuthority::Tenant(tenant), TENANT),
+        ] {
+            assert_eq!(authority.oauth_endpoint(), format!("https://login.microsoftonline.com/{segment}/oauth2/v2.0"));
+        }
+        for invalid in [
+            "common",
+            "consumers",
+            "organizations",
+            CONSUMER_TENANT,
+            "00000000-0000-0000-0000-000000000000",
+            "11112222-3333-4444-aaaa-abcdef123456/token",
+            "11112222/3333-4444-aaaa-abcdef123456",
+        ] {
+            assert!(invalid.parse::<TenantId>().is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn organizational_errors_redact_response_and_require_state() {
+        let body = br#"{"error":"interaction_required","error_description":"SECRET","claims":"SECRET"}"#;
+        assert_eq!(organizational_refusal(400, body, true).to_string(), "sign-in failed: interactive sign-in required");
+        for status in [302, 429, 503] {
+            let err = organizational_refusal(status, body, true);
+            assert_eq!(err.status(), Some(status));
+            assert!(!err.to_string().contains("SECRET"));
+        }
+        assert!(matches!(organizational_refusal(400, br#"{"error":"invalid_grant"}"#, true), Error::NotSignedIn));
+        assert!(matches!(organizational_refusal(400, br#"{"error":"invalid_grant"}"#, false), Error::Auth(_)));
+        let error =
+            parse_redirect(b"GET /?state=good&error=access_denied&error_description=SECRET HTTP/1.1", "good", false)
+                .unwrap()
+                .unwrap_err();
+        assert_eq!(error.to_string(), "sign-in failed: access denied");
+        for request in [
+            &b"GET /?state=wrong&error=access_denied HTTP/1.1"[..],
+            b"GET /?state=wrong&state=good&code=SECRET HTTP/1.1",
+            b"GET /other?state=good&code=SECRET HTTP/1.1",
+            b"POST /?state=good&code=SECRET HTTP/1.1",
+        ] {
+            assert!(parse_redirect(request, "good", false).is_none());
+        }
+    }
+
+    async fn read_token_request(listener: &TcpListener) -> (TcpStream, std::collections::HashMap<String, String>) {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut headers = String::new();
+        loop {
+            assert_ne!(stream.read_line(&mut headers).await.unwrap(), 0);
+            if headers.ends_with("\r\n\r\n") {
+                break;
+            }
+        }
+        assert!(headers.starts_with(&format!("POST /{TENANT}/oauth2/v2.0/token HTTP/1.1\r\n")));
+        assert!(headers.contains("cache-control: no-store\r\n"));
+        let length = headers.lines().find_map(|line| line.strip_prefix("content-length: ")).unwrap().parse().unwrap();
+        let mut bytes = vec![0; length];
+        stream.read_exact(&mut bytes).await.unwrap();
+        (stream.into_inner(), url::form_urlencoded::parse(&bytes).into_owned().collect())
+    }
+
+    fn auth_for_fixture(listener: &TcpListener, http: reqwest::Client) -> Auth {
+        let authority = AuthAuthority::Tenant(TENANT.parse().unwrap());
+        let mut auth =
+            Auth::with_client(http, "app-id".into(), READ_ONLY_SCOPE, Box::<EphemeralTokenStore>::default(), authority);
+        auth.oauth_endpoint = format!("http://{}/{TENANT}/oauth2/v2.0", listener.local_addr().unwrap());
+        auth
+    }
+
+    async fn token_fixture_response(stream: &mut TcpStream, access: &str, refresh: &str) {
+        let body = format!(r#"{{"access_token":"{access}", "refresh_token":"{refresh}", "expires_in":3600}}"#);
+        stream
+            .write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tenant_sign_in_and_refresh_use_one_authority_and_ephemeral_store() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = oauth_http_builder().https_only(false).no_proxy().build().unwrap();
+        let auth = auth_for_fixture(&listener, http);
+        let (opened, authorization_url) = tokio::sync::oneshot::channel();
+        let fixture = tokio::spawn(async move {
+            let url: url::Url = authorization_url.await.unwrap();
+            assert_eq!(url.path(), format!("/{TENANT}/oauth2/v2.0/authorize"));
+            let params: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+            assert_eq!(params["code_challenge_method"], "S256");
+            assert_eq!(params["prompt"], "select_account");
+            assert!(!params.contains_key("claims"), "claims handling is gated");
+            let redirect = url::Url::parse(&params["redirect_uri"]).unwrap();
+            let state = params["state"].clone();
+            let browser = tokio::spawn(async move {
+                let mut browser = TcpStream::connect(("127.0.0.1", redirect.port().unwrap())).await.unwrap();
+                browser.write_all(b"GET /?code=fixture-").await.unwrap();
+                browser.write_all(format!("code&state={state} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+                let mut reply = String::new();
+                browser.read_to_string(&mut reply).await.unwrap();
+                assert!(reply.contains("Cache-Control: no-store"));
+                assert!(!reply.contains("fixture-code"));
+            });
+            let (mut stream, form) = read_token_request(&listener).await;
+            assert_eq!(form["grant_type"], "authorization_code");
+            assert_eq!(form["code"], "fixture-code");
+            assert_eq!(form["client_id"], "app-id");
+            assert_eq!(form["scope"], READ_ONLY_SCOPE);
+            assert!(!form.contains_key("client_secret"));
+            let derived = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(sha2::Sha256::digest(form["code_verifier"].as_bytes()));
+            assert_eq!(params["code_challenge"], derived);
+            browser.await.unwrap();
+            token_fixture_response(&mut stream, "first-access", "fixture-refresh").await;
+            let (mut stream, form) = read_token_request(&listener).await;
+            assert_eq!(form["grant_type"], "refresh_token");
+            assert_eq!(form["refresh_token"], "fixture-refresh");
+            token_fixture_response(&mut stream, "next-access", "new-refresh").await;
+        });
+        auth.sign_in_with_browser(true, |url| opened.send(url::Url::parse(url).unwrap()).unwrap()).await.unwrap();
+        assert_eq!(auth.access_token().await.unwrap(), "first-access");
+        auth.invalidate("first-access").await;
+        assert_eq!(auth.access_token().await.unwrap(), "next-access");
+        auth.sign_out().await.unwrap();
+        assert!(matches!(auth.access_token().await, Err(Error::NotSignedIn)));
+        fixture.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn organizational_refresh_does_not_follow_a_redirect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = oauth_http_builder().https_only(false).no_proxy().build().unwrap();
+        let auth = auth_for_fixture(&listener, http);
+        auth.store.save("fixture-refresh").unwrap();
+        let fixture = tokio::spawn(async move {
+            let (mut stream, _) = read_token_request(&listener).await;
+            stream
+                .write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /leaked\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err());
+        });
+        assert_eq!(auth.access_token().await.unwrap_err().status(), Some(307));
+        fixture.await.unwrap();
+    }
 
     #[test]
     fn only_a_real_oauth_refusal_asks_to_sign_in_again() {

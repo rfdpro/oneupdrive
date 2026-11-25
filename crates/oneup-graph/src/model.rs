@@ -1,4 +1,4 @@
-//! The subset of Microsoft Graph's `driveItem` that OneUpDrive uses.
+//! The subset of Microsoft Graph's drive and site resources OneUpDrive uses.
 
 use base64::Engine as _;
 use serde::Deserialize;
@@ -12,24 +12,63 @@ use serde::Deserialize;
 pub const ITEM_SELECT: &str =
     "id,name,size,eTag,parentReference,file,folder,package,deleted,root,fileSystemInfo,shared";
 
-/// The account's drive (`GET /me/drive`), only what identifies it.
+/// Metadata that identifies a OneDrive drive or SharePoint document library.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Drive {
     pub id: String,
-    /// `personal` for OneDrive Personal, the only kind supported.
+    /// The drive's type as returned by Graph.
     #[serde(default)]
     pub drive_type: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub web_url: Option<String>,
     /// Whose it is: shown so people can tell which account signed in.
     #[serde(default)]
     pub owner: Option<Owner>,
 }
 
 impl Drive {
+    pub fn kind(&self) -> DriveKind {
+        match self.drive_type.as_deref() {
+            Some("personal") => DriveKind::Personal,
+            Some("business") => DriveKind::Business,
+            Some("documentLibrary") => DriveKind::DocumentLibrary,
+            _ => DriveKind::Unknown,
+        }
+    }
+
     /// The owner's display name, if Graph gave one.
     pub fn owner_name(&self) -> Option<&str> {
         self.owner.as_ref()?.user.as_ref()?.display_name.as_deref().filter(|n| !n.is_empty())
     }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum DriveKind {
+    Personal,
+    Business,
+    DocumentLibrary,
+    Unknown,
+}
+
+/// A site returned by SharePoint site lookup or search.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Site {
+    pub id: String,
+    pub name: Option<String>,
+    pub display_name: Option<String>,
+    pub web_url: Option<String>,
+}
+
+/// One page of a Graph collection. The next link is an opaque continuation.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CollectionPage<T> {
+    pub value: Vec<T>,
+    #[serde(rename = "@odata.nextLink")]
+    pub next_link: Option<String>,
 }
 
 /// A drive's `owner` (an identity set; only the user part is used).

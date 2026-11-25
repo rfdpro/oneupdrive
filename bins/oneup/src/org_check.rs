@@ -1,0 +1,311 @@
+//! Read-only qualification of organizational Graph access with ephemeral credentials.
+
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use oneup_graph::auth::{AuthAuthority, EphemeralTokenStore, TenantId};
+use oneup_graph::model::{CollectionPage, DriveKind};
+use oneup_graph::{Aimd, Auth, Graph};
+use serde_json::{Value, json};
+
+#[derive(clap::Args)]
+pub struct Args {
+    /// Directory (tenant) ID of the test organization
+    #[arg(long)]
+    tenant: TenantId,
+    /// Maximum pages to read for this check
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=10))]
+    pages: u8,
+    #[command(subcommand)]
+    check: Check,
+}
+
+#[derive(clap::Subcommand)]
+enum Check {
+    /// Identify the signed-in user's work or school OneDrive
+    Drive,
+    /// Search SharePoint sites
+    Sites { query: String },
+    /// List document libraries for a SharePoint site
+    Libraries {
+        #[arg(long, required_unless_present = "site_id", conflicts_with = "site_id")]
+        site_url: Option<String>,
+        #[arg(long)]
+        site_id: Option<String>,
+    },
+    /// List folder entries by drive and folder ID
+    Folder {
+        drive_id: String,
+        #[arg(long)]
+        folder_id: Option<String>,
+    },
+    /// Check an initial drive-root inventory in memory
+    Delta { drive_id: String },
+}
+
+impl Check {
+    fn scope(&self) -> &'static str {
+        match self {
+            Self::Drive => oneup_graph::auth::READ_ONLY_SCOPE,
+            Self::Sites { .. } | Self::Libraries { .. } => "Sites.Read.All offline_access",
+            Self::Folder { .. } | Self::Delta { .. } => "Files.Read.All offline_access",
+        }
+    }
+}
+
+pub async fn run(client_id: Option<&str>, args: &Args) -> Result<()> {
+    let client_id = client_id
+        .filter(|id| !id.trim().is_empty())
+        .context("set ONEUP_CLIENT_ID or pass --client-id for the test app registration")?;
+    let http = oneup_app::setup::http()?;
+    let auth = Arc::new(Auth::new_with_authority(
+        client_id.to_owned(),
+        args.check.scope(),
+        Box::new(EphemeralTokenStore::default()),
+        AuthAuthority::Tenant(args.tenant.clone()),
+    )?);
+    eprintln!("In the browser, sign in with the dedicated work or school test account.");
+    let (failed_to_open, failed) = tokio::sync::oneshot::channel();
+    let launch = |url: &str| {
+        if let Err(e) = std::process::Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", url]).spawn() {
+            let _ = failed_to_open.send(e);
+        }
+    };
+    tokio::select! {
+        signed_in = auth.sign_in_with_browser(true, launch) => signed_in.map_err(safe_error)?,
+        Ok(e) = failed => return Err(e).context("opening the browser"),
+    }
+    let graph = Graph::new(http, auth, Aimd::new(1, 1));
+    let mut output = std::io::stdout().lock();
+    check(&graph, &args.check, args.pages, &mut output).await
+}
+
+async fn check(graph: &Graph, check: &Check, pages: u8, output: &mut impl std::io::Write) -> Result<()> {
+    match check {
+        Check::Drive => {
+            let found = write_pages(
+                pages,
+                output,
+                async |next| {
+                    let mut page = graph.organizational_drives_page(next).await?;
+                    page.value.retain(|drive| drive.kind() == DriveKind::Business);
+                    Ok(page)
+                },
+                |drive| json!({"id": drive.id, "name": drive.name, "type": "business"}),
+            )
+            .await?;
+            if found == 0 {
+                bail!("no work or school OneDrive was listed in the pages checked");
+            }
+        }
+        Check::Sites { query } => {
+            write_pages(
+                pages,
+                output,
+                async |next| graph.search_sites_page(query, next).await,
+                |site| json!({"id": site.id, "name": site.display_name.or(site.name)}),
+            )
+            .await?;
+        }
+        Check::Libraries { site_url, site_id } => {
+            let id = match (site_url, site_id) {
+                (Some(url), None) => graph.site_by_url(url).await.map_err(safe_error)?.id,
+                (None, Some(id)) => id.clone(),
+                _ => bail!("choose a site URL or site ID"),
+            };
+            write_pages(
+                pages,
+                output,
+                async |next| graph.site_drives_page(&id, next).await,
+                |drive| json!({"id": drive.id, "name": drive.name, "type": drive.drive_type}),
+            )
+            .await?;
+        }
+        Check::Folder { drive_id, folder_id } => {
+            require_organizational_drive(graph, drive_id).await?;
+            let folder_id = match folder_id {
+                Some(id) => id.clone(),
+                None => graph.drive_root(drive_id).await.map_err(safe_error)?.id,
+            };
+            write_pages(
+                pages,
+                output,
+                async |next| graph.drive_children_page(drive_id, &folder_id, next).await,
+                |item| json!({"id": item.id, "name": item.name, "folder": item.folder.is_some()}),
+            )
+            .await?;
+        }
+        Check::Delta { drive_id } => {
+            require_organizational_drive(graph, drive_id).await?;
+            let root = graph.drive_root(drive_id).await.map_err(safe_error)?;
+            if root.id.is_empty() || root.folder.is_none() || root.is_deleted() {
+                bail!("Graph did not return the requested drive's root folder");
+            }
+            let mut inventory = oneup_store::Store::open_in_memory()?;
+            let rules = oneup_rules::ExcludeSet::none();
+            let mut next = None;
+            for _ in 0..pages {
+                let page = graph
+                    .drive_root_delta_page(drive_id, next.as_deref())
+                    .await
+                    .map_err(oneup_remote::organization::Blocked::from)?;
+                let mut tally =
+                    oneup_remote::organization::apply_delta_page(&mut inventory, &rules, &root.id, Ok(&page))?;
+                if page.next_link.is_none() {
+                    let (root_present, orphans) = inventory.write(|ops| {
+                        oneup_remote::ingest::resolve_local_orphans(ops, &rules, &mut tally)?;
+                        Ok((ops.remote_root()?.is_some(), ops.stats()?.orphans))
+                    })?;
+                    if !root_present || orphans != 0 {
+                        bail!("the completed inventory is missing its root or parent folders");
+                    }
+                }
+                writeln!(
+                    output,
+                    "{}",
+                    json!({
+                        "entries": page.value.len(),
+                        "stored": tally.stored,
+                        "deferred": tally.orphaned,
+                        "more": page.next_link.is_some(),
+                        "has_bookmark": page.delta_link.is_some(),
+                    })
+                )?;
+                next = page.next_link;
+                if next.is_none() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn require_organizational_drive(graph: &Graph, drive_id: &str) -> Result<()> {
+    let drive = graph.drive_by_id(drive_id).await.map_err(safe_error)?;
+    if !matches!(drive.kind(), DriveKind::Business | DriveKind::DocumentLibrary) || drive.id != drive_id {
+        bail!("the requested drive is not the work or school drive or SharePoint library returned by Graph");
+    }
+    Ok(())
+}
+
+async fn write_pages<T>(
+    pages: u8,
+    output: &mut impl std::io::Write,
+    mut get: impl AsyncFnMut(Option<&str>) -> oneup_graph::Result<CollectionPage<T>>,
+    row: impl Fn(T) -> Value,
+) -> Result<usize> {
+    let mut next = None;
+    let mut found = 0;
+    for _ in 0..pages {
+        let page = get(next.as_deref()).await.map_err(safe_error)?;
+        next = page.next_link;
+        let items: Vec<_> = page.value.into_iter().map(&row).collect();
+        found += items.len();
+        writeln!(output, "{}", json!({"items": items, "more": next.is_some()}))?;
+        if next.is_none() {
+            break;
+        }
+    }
+    Ok(found)
+}
+
+fn safe_error(e: oneup_graph::Error) -> anyhow::Error {
+    use oneup_graph::Error;
+    match e {
+        Error::ClaimsChallenge | Error::ResponseTooLarge => e.into(),
+        Error::Status { status, .. } => anyhow::anyhow!("Microsoft returned HTTP {status}"),
+        Error::Invalid(message) => anyhow::anyhow!("{message}"),
+        Error::Auth(_) | Error::NotSignedIn => anyhow::anyhow!("Microsoft 365 sign-in was not completed"),
+        Error::Json(_) => anyhow::anyhow!("Microsoft returned an unexpected response"),
+        _ => anyhow::anyhow!("the request to Microsoft did not complete"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    async fn delta_case(items: Vec<Value>) -> (Result<()>, Vec<u8>) {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1.0", server.local_addr().unwrap());
+        let bookmark = format!("{base}/drives/d/root/delta?token=bookmark-kept-out-of-output");
+        let handle = tokio::spawn(async move {
+            for (prefix, body) in [
+                ("GET /v1.0/drives/d?", json!({"id": "d", "driveType": "business"})),
+                ("GET /v1.0/drives/d/root?", json!({"id": "r", "name": "root", "folder": {}, "root": {}})),
+                (
+                    "GET /v1.0/drives/d/root/delta?",
+                    json!({
+                        "value": items,
+                        "@odata.deltaLink": bookmark,
+                    }),
+                ),
+            ] {
+                let (socket, _) = server.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with(prefix), "{line}");
+                loop {
+                    line.clear();
+                    if stream.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let body = body.to_string();
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                stream.get_mut().write_all(head.as_bytes()).await.unwrap();
+                stream.get_mut().write_all(body.as_bytes()).await.unwrap();
+            }
+        });
+        let graph = Graph::for_tests(&base, 1).await;
+        let mut output = Vec::new();
+        let result = check(&graph, &Check::Delta { drive_id: "d".into() }, 1, &mut output).await;
+        handle.await.unwrap();
+        (result, output)
+    }
+
+    #[tokio::test]
+    async fn delta_probe_reports_inventory_without_exposing_the_bookmark() {
+        let item = json!({"id": "r", "name": "root", "folder": {}, "root": {}});
+        let (result, output) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), delta_case(vec![item])).await.unwrap();
+        result.unwrap();
+        let report: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(report, json!({"entries": 1, "stored": 1, "deferred": 0, "more": false, "has_bookmark": true}));
+    }
+
+    #[tokio::test]
+    async fn delta_probe_holds_a_removal_without_reporting_success() {
+        let item = json!({"id": "old", "deleted": {}});
+        let (result, output) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), delta_case(vec![item])).await.unwrap();
+        assert!(result.unwrap_err().to_string().contains("could not be verified"));
+        assert!(output.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delta_probe_reconciles_out_of_order_parents_and_refuses_missing_parents() {
+        let root = json!({"id": "r", "name": "root", "folder": {}, "root": {}});
+        let folder =
+            |parent| json!({"id": "child", "name": "Test folder", "folder": {}, "parentReference": {"id": parent}});
+        let (result, output) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), delta_case(vec![folder("r"), root.clone()]))
+                .await
+                .unwrap();
+        result.unwrap();
+        let report: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(report["stored"], 2);
+        assert_eq!(report["deferred"], 0);
+
+        let (result, output) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), delta_case(vec![folder("absent"), root]))
+                .await
+                .unwrap();
+        assert!(result.unwrap_err().to_string().contains("missing its root or parent folders"));
+        assert!(output.is_empty());
+    }
+}

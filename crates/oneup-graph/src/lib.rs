@@ -24,7 +24,10 @@ pub mod throttle;
 pub use auth::{Auth, DpapiFileStore, TokenStore, usable_sign_in};
 pub use client::{Graph, NetStats};
 pub use limiter::Aimd;
-pub use model::{Drive, DriveItem, FileVersion, ItemSharing, Page, Permission, SharedFolder, SharedItem};
+pub use model::{
+    CollectionPage, Drive, DriveItem, DriveKind, FileVersion, ItemSharing, Page, Permission, SharedFolder, SharedItem,
+    Site,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -39,6 +42,10 @@ pub enum Error {
     Stalled(&'static str, u64),
     #[error("unexpected response: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("Graph response exceeds the size limit")]
+    ResponseTooLarge,
+    #[error("your organization requires additional sign-in claims")]
+    ClaimsChallenge,
     #[error("sign-in failed: {0}")]
     Auth(String),
     #[error("not signed in; run `oneup login`")]
@@ -138,6 +145,7 @@ impl Error {
     pub fn status(&self) -> Option<u16> {
         match self {
             Error::Status { status, .. } => Some(*status),
+            Error::ClaimsChallenge => Some(401),
             _ => None,
         }
     }
@@ -173,9 +181,11 @@ impl Error {
             }
             Error::OverBudget => "data budget used up".into(),
             Error::Auth(_) => "sign-in failed".into(),
+            Error::ClaimsChallenge => "your organization requires additional sign-in claims".into(),
             Error::NotSignedIn => "not signed in".into(),
             Error::Invalid(what) => (*what).into(),
             Error::Json(_) => "unexpected answer from OneDrive".into(),
+            Error::ResponseTooLarge => "OneDrive response exceeds the size limit".into(),
             Error::Sys(_) | Error::Io(_) | Error::Local(_) | Error::Push(_) => "error on this PC".into(),
         }
     }

@@ -1339,6 +1339,12 @@ impl Ops<'_> {
 
     // ------------------------------------------------------------ orphans
 
+    /// Removes buffered metadata for an item superseded by a newer feed entry.
+    pub fn forget_orphan(&self, id: &str) -> Result<()> {
+        self.c.prepare_cached("DELETE FROM remote_orphan WHERE id = ?1")?.execute([id])?;
+        Ok(())
+    }
+
     /// Buffers an entry whose parent is unknown. `catch_up` records whether
     /// it came from the incremental feed (where a folder's contents are *not*
     /// delivered alongside it).

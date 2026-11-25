@@ -24,6 +24,7 @@
 pub mod hint;
 pub mod ingest;
 mod mirror;
+pub mod organization;
 
 pub use hint::SplitHint;
 pub use mirror::{Config, Mirror, Phase, Progress, RemoteApi, Summary};

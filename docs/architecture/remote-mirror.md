@@ -80,6 +80,12 @@ A hint is the set of case-folded (`oneup_sync::fold`) **ancestor paths** of excl
 
 Hints only change a unit's **kind** (List vs Delta), never *what* ends up in the mirror. A wrong or stale hint (folders renamed since the scan, local-only folders, garbage) costs speed, not correctness: excluded items below a Delta unit are still dropped after download. Thresholds alone don't generalise from one drive to another, which is why hints come first.
 
+## Organizational inventory checks
+
+The developer command `oneup org-check` uses a public client with an explicit Entra tenant authority. It holds the credentials and a bounded preview inventory in memory. It reads work or school drive metadata and SharePoint site, library, folder and drive-root delta pages. Graph requests validate the origin and scope of continuation links, and the diagnostic keeps those links out of its output.
+
+`oneup_remote::organization` validates an entire delta page before ingesting live items. Ambiguous removals and incomplete entries block the page. The preview can observe a completed feed, while sync planning and effects use the product's existing Personal mirror. [Data safety](data-safety.md)
+
 ## Testing
 `crates/oneup-remote/tests/mirror.rs` runs the real engine against an in-memory fake OneDrive. The fake reproduces Graph's measured behaviour: paging, re-emitted folders, current-state deltas, moved folders without contents, top-only deletes. It can also scramble delivery order and fail mid-run.
 
