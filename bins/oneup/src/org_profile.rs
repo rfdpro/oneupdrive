@@ -1,4 +1,8 @@
-//! Windows-user credentials for a named organizational qualification profile.
+//! Windows-user credentials and inventory for a named organizational qualification profile.
+
+mod inventory;
+
+pub use inventory::OrgInventoryStore;
 
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read as _};
@@ -34,6 +38,7 @@ pub struct OrgProfileStore {
     path: PathBuf,
     binding: Vec<u8>,
     initialized: Mutex<bool>,
+    inventory_open: Mutex<()>,
     _lock: File,
     _dir: File,
     _namespace: File,
@@ -91,6 +96,7 @@ impl OrgProfileStore {
             path,
             binding,
             initialized: Mutex::new(false),
+            inventory_open: Mutex::new(()),
             _lock: lock,
             _dir: dir_handle,
             _namespace: namespace_handle,

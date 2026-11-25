@@ -1,0 +1,25 @@
+#![allow(clippy::unwrap_used)]
+
+use std::process::Command;
+
+#[test]
+fn inventory_checks_profile_and_data_dir_before_authentication() {
+    let fixture = tempfile::tempdir().unwrap();
+    let data_dir = fixture.path().join("unused-data-dir");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_oneup"));
+    command.env_remove("ONEUP_CLIENT_ID").args([
+        "org-check",
+        "--tenant",
+        "11112222-3333-4444-aaaa-abcdef123456",
+        "inventory",
+        "test-drive",
+    ]);
+    let missing_profile = command.output().unwrap();
+    assert!(!missing_profile.status.success());
+    assert!(String::from_utf8_lossy(&missing_profile.stderr).contains("inventory requires --profile and --user"));
+
+    let custom_data_dir = command.arg("--data-dir").arg(&data_dir).output().unwrap();
+    assert!(!custom_data_dir.status.success());
+    assert!(String::from_utf8_lossy(&custom_data_dir.stderr).contains("org-check does not use a data folder"));
+    assert!(!data_dir.exists());
+}

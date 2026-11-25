@@ -1,10 +1,10 @@
-//! Synthetic Graph responses and an in-memory inventory. No service calls.
+//! Synthetic Graph responses and temporary inventories. No service calls.
 
 #![allow(clippy::unwrap_used)]
 
 use oneup_graph::{DriveItem, Page};
 use oneup_remote::ingest::{Tally, resolve_local_orphans};
-use oneup_remote::organization::{Blocked, Error, apply_delta_page};
+use oneup_remote::organization::{Blocked, Error, apply_checkpointed_page, apply_delta_page, read_checkpoint};
 use oneup_rules::ExcludeSet;
 use oneup_store::{Cursor, CursorState, Store};
 use oneup_sync::{Base, LocalId, NodeKind, ROOT, RemoteId};
@@ -222,4 +222,298 @@ fn rejects_the_wrong_stored_or_reported_drive_root() {
         assert!(matches!(result, Err(Error::Blocked(Blocked::RootMismatch))));
         assert_retained(&store);
     }
+}
+
+const BINDING: &str = "v1:tenant:user:app:scope:profile:drive:root";
+const NEXT_SEAL: &str = "[153,112,92,227]";
+const FINAL_SEAL: &str = "[252,179,230,140]";
+
+struct TempDb(std::path::PathBuf);
+
+impl TempDb {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("oneup-org-inventory-{tag}-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn open(&self) -> Store {
+        Store::open(&self.0.join("inventory.db"), 1024).unwrap()
+    }
+}
+
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        for name in ["inventory.db-wal", "inventory.db-shm", "inventory.db"] {
+            let _ = std::fs::remove_file(self.0.join(name));
+        }
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+fn partial_page(entries: &[&str]) -> Page {
+    Page {
+        next_link: Some("https://graph.microsoft.com/v1.0/drives/drive/root/delta?$skiptoken=private-next".into()),
+        delta_link: None,
+        ..page(entries)
+    }
+}
+
+#[test]
+fn reopens_with_partial_rows_and_checkpoint_then_atomically_finishes() {
+    let db = TempDb::new("reopen");
+    let rules = ExcludeSet::none();
+    {
+        let mut store = db.open();
+        assert_eq!(read_checkpoint(&mut store, BINDING, "root").unwrap(), None);
+        let first = partial_page(&[FILE, FOLDER]);
+        let tally = apply_checkpointed_page(&mut store, &rules, BINDING, "root", None, NEXT_SEAL, Ok(&first)).unwrap();
+        assert_eq!(tally.orphaned, 2);
+        store
+            .read(|ops| {
+                assert_eq!(ops.durable_commits()?, 1);
+                assert!(ops.has_remote_orphans()?);
+                assert!(ops.cursor()?.is_none());
+                assert!(ops.meta_under("org_inventory")?.iter().all(|(_, value)| !value.contains("private-next")));
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    {
+        let mut store = db.open();
+        let actual = read_checkpoint(&mut store, BINDING, "root").unwrap();
+        assert_eq!(actual.as_deref(), Some(NEXT_SEAL));
+        let missing = r#"{"id":"missing","name":"Unknown parent","folder":{},"parentReference":{"id":"unknown"}}"#;
+        let incomplete = page(&[ROOT_ENTRY, missing]);
+        let result = apply_checkpointed_page(
+            &mut store,
+            &rules,
+            BINDING,
+            "root",
+            actual.as_deref(),
+            FINAL_SEAL,
+            Ok(&incomplete),
+        );
+        assert!(matches!(result, Err(Error::Blocked(Blocked::UnresolvedParents))));
+    }
+
+    let mut store = db.open();
+    assert_eq!(read_checkpoint(&mut store, BINDING, "root").unwrap().as_deref(), Some(NEXT_SEAL));
+    store
+        .read(|ops| {
+            assert_eq!(ops.durable_commits()?, 1);
+            assert_eq!(ops.stats()?.orphans, 2);
+            assert!(ops.get_item("root")?.is_none());
+            assert!(ops.get_item("folder")?.is_none());
+            assert!(ops.get_item("file")?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    let tally = apply_checkpointed_page(
+        &mut store,
+        &rules,
+        BINDING,
+        "root",
+        Some(NEXT_SEAL),
+        FINAL_SEAL,
+        Ok(&page(&[ROOT_ENTRY])),
+    )
+    .unwrap();
+    assert_eq!((tally.stored, tally.orphaned, tally.deleted), (3, 0, 0));
+    assert_eq!(read_checkpoint(&mut store, BINDING, "root").unwrap().as_deref(), Some(FINAL_SEAL));
+    store
+        .read(|ops| {
+            assert_eq!(ops.durable_commits()?, 2);
+            assert_eq!(ops.get_item("file")?.unwrap().parent_id.as_deref(), Some("folder"));
+            assert!(!ops.has_remote_orphans()?);
+            assert!(ops.cursor()?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    apply_checkpointed_page(&mut store, &rules, BINDING, "root", Some(FINAL_SEAL), "[231,0]", Ok(&page(&[]))).unwrap();
+}
+
+#[test]
+fn terminal_page_requires_root_and_plaintext_checkpoints_are_refused() {
+    let rules = ExcludeSet::none();
+    let mut store = Store::open_in_memory().unwrap();
+    let result = apply_checkpointed_page(&mut store, &rules, BINDING, "root", None, FINAL_SEAL, Ok(&page(&[FOLDER])));
+    assert!(matches!(result, Err(Error::Blocked(Blocked::RootMismatch))));
+    let changes = partial_page(&[ROOT_ENTRY]);
+    for invalid in ["", "line\nbreak", "https://graph.microsoft.com/unsealed", changes.next_link.as_deref().unwrap()] {
+        let result = apply_checkpointed_page(&mut store, &rules, BINDING, "root", None, invalid, Ok(&changes));
+        assert!(matches!(result, Err(Error::Blocked(Blocked::InventoryState))));
+    }
+    assert_eq!(read_checkpoint(&mut store, BINDING, "root").unwrap(), None);
+    assert_eq!(store.read(|ops| ops.durable_commits()).unwrap(), 0);
+}
+
+#[test]
+fn checkpoint_comparison_rejects_a_concurrent_stale_page() {
+    let rules = ExcludeSet::none();
+    let db = TempDb::new("stale");
+    let mut first = db.open();
+    apply_checkpointed_page(
+        &mut first,
+        &rules,
+        BINDING,
+        "root",
+        None,
+        NEXT_SEAL,
+        Ok(&partial_page(&[ROOT_ENTRY, FOLDER, FILE])),
+    )
+    .unwrap();
+    let mut other = db.open();
+    let stale = read_checkpoint(&mut other, BINDING, "root").unwrap();
+    apply_checkpointed_page(&mut first, &rules, BINDING, "root", Some(NEXT_SEAL), FINAL_SEAL, Ok(&page(&[RENAME])))
+        .unwrap();
+    let result =
+        apply_checkpointed_page(&mut other, &rules, BINDING, "root", stale.as_deref(), "[3,4]", Ok(&page(&[FILE])));
+    assert!(matches!(result, Err(Error::Blocked(Blocked::CheckpointChanged))));
+    assert_eq!(read_checkpoint(&mut other, BINDING, "root").unwrap().as_deref(), Some(FINAL_SEAL));
+    other
+        .read(|ops| {
+            assert_eq!(ops.durable_commits()?, 2);
+            assert_eq!(ops.get_item("file")?.unwrap().etag.as_deref(), Some("v2"));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn bound_inventory_refuses_removals_and_access_failures_without_advancing() {
+    let rules = ExcludeSet::none();
+    let mut store = Store::open_in_memory().unwrap();
+    apply_checkpointed_page(
+        &mut store,
+        &rules,
+        BINDING,
+        "root",
+        None,
+        NEXT_SEAL,
+        Ok(&partial_page(&[ROOT_ENTRY, FOLDER, FILE])),
+    )
+    .unwrap();
+    let removal = r#"{"id":"folder","deleted":{}}"#;
+    let result = apply_checkpointed_page(
+        &mut store,
+        &rules,
+        BINDING,
+        "root",
+        Some(NEXT_SEAL),
+        FINAL_SEAL,
+        Ok(&page(&[RENAME, removal])),
+    );
+    assert!(matches!(result, Err(Error::Blocked(Blocked::UnverifiedRemoval))));
+    let expired = oneup_graph::Error::Status { status: 410, what: "cursor-token".into(), body: "claims".into() };
+    let result =
+        apply_checkpointed_page(&mut store, &rules, BINDING, "root", Some(NEXT_SEAL), FINAL_SEAL, Err(expired));
+    assert!(matches!(result, Err(Error::Blocked(Blocked::CursorExpired))));
+    assert_eq!(read_checkpoint(&mut store, BINDING, "root").unwrap().as_deref(), Some(NEXT_SEAL));
+    store
+        .read(|ops| {
+            assert_eq!(ops.durable_commits()?, 1);
+            assert_eq!(ops.get_item("file")?.unwrap().etag.as_deref(), Some("v1"));
+            assert_eq!(ops.synced_stats()?.remote_tombstones, 0);
+            assert!(ops.cursor()?.is_none());
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn checks_binding_before_releasing_sealed_state_and_refuses_damaged_metadata() {
+    let rules = ExcludeSet::none();
+    let mut store = Store::open_in_memory().unwrap();
+    apply_checkpointed_page(&mut store, &rules, BINDING, "root", None, FINAL_SEAL, Ok(&page(&[ROOT_ENTRY]))).unwrap();
+    let result = apply_delta_page(&mut store, &rules, "root", Ok(&page(&[FOLDER])));
+    assert!(matches!(result, Err(Error::Blocked(Blocked::InventoryState))));
+    assert!(matches!(read_checkpoint(&mut store, BINDING, "wrong"), Err(Error::Blocked(Blocked::RootMismatch))));
+
+    let checkpoint_key = "org_inventory.checkpoint";
+    store.write(|ops| ops.meta_set(checkpoint_key, "corrupt")).unwrap();
+    assert!(matches!(read_checkpoint(&mut store, "different", "root"), Err(Error::Blocked(Blocked::BindingMismatch))));
+    assert!(matches!(read_checkpoint(&mut store, BINDING, "root"), Err(Error::Blocked(Blocked::InventoryState))));
+    store.write(|ops| ops.meta_delete(checkpoint_key)).unwrap();
+    assert!(matches!(read_checkpoint(&mut store, BINDING, "root"), Err(Error::Blocked(Blocked::InventoryState))));
+
+    store.write(|ops| ops.meta_set(checkpoint_key, &format!("complete\n{FINAL_SEAL}"))).unwrap();
+    store
+        .write(|ops| {
+            let mut duplicate_root = ops.get_item("root")?.unwrap();
+            duplicate_root.id = "foreign-root".into();
+            ops.upsert_item(&duplicate_root, false)
+        })
+        .unwrap();
+    assert!(matches!(read_checkpoint(&mut store, BINDING, "root"), Err(Error::Blocked(Blocked::RootMismatch))));
+    store.write(|ops| ops.clear_remote()).unwrap();
+    assert!(matches!(read_checkpoint(&mut store, BINDING, "root"), Err(Error::Blocked(Blocked::InventoryState))));
+    assert!(matches!(read_checkpoint(&mut inventory(), BINDING, "root"), Err(Error::Blocked(Blocked::InventoryState))));
+}
+
+#[test]
+fn cyclic_folder_moves_and_file_parents_hold_the_page() {
+    let rules = ExcludeSet::none();
+    let mut store = Store::open_in_memory().unwrap();
+    let child = r#"{"id":"child","name":"Monthly","folder":{},"parentReference":{"id":"folder"}}"#;
+    let first = page(&[ROOT_ENTRY, FOLDER, FILE, child]);
+    apply_checkpointed_page(&mut store, &rules, BINDING, "root", None, NEXT_SEAL, Ok(&first)).unwrap();
+
+    let cycle = r#"{"id":"folder","name":"Reports","folder":{},"parentReference":{"id":"child"}}"#;
+    let below_file = r#"{"id":"folder","name":"Reports","folder":{},"parentReference":{"id":"file"}}"#;
+    for invalid in [cycle, below_file] {
+        let changes = partial_page(&[RENAME, invalid]);
+        let result =
+            apply_checkpointed_page(&mut store, &rules, BINDING, "root", Some(NEXT_SEAL), FINAL_SEAL, Ok(&changes));
+        assert!(matches!(result, Err(Error::Blocked(Blocked::UnresolvedParents))));
+        assert_eq!(read_checkpoint(&mut store, BINDING, "root").unwrap().as_deref(), Some(NEXT_SEAL));
+        store
+            .read(|ops| {
+                assert_eq!(ops.get_item("file")?.unwrap().etag.as_deref(), Some("v1"));
+                assert_eq!(ops.get_item("folder")?.unwrap().parent_id.as_deref(), Some("root"));
+                assert_eq!(ops.durable_commits()?, 1);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    // The second move breaks the temporary loop before the page is committed.
+    let moved_child = r#"{"id":"child","name":"Monthly","folder":{},"parentReference":{"id":"root"}}"#;
+    let valid = page(&[cycle, moved_child]);
+    apply_checkpointed_page(&mut store, &rules, BINDING, "root", Some(NEXT_SEAL), FINAL_SEAL, Ok(&valid)).unwrap();
+    assert_eq!(read_checkpoint(&mut store, BINDING, "root").unwrap().as_deref(), Some(FINAL_SEAL));
+}
+
+#[test]
+fn resolving_an_earlier_orphan_cannot_commit_a_new_cycle() {
+    let rules = ExcludeSet::none();
+    let mut store = Store::open_in_memory().unwrap();
+    let first = page(&[ROOT_ENTRY, FOLDER]);
+    apply_checkpointed_page(&mut store, &rules, BINDING, "root", None, NEXT_SEAL, Ok(&first)).unwrap();
+    let deferred = r#"{"id":"folder","name":"Reports","folder":{},"parentReference":{"id":"later"}}"#;
+    apply_checkpointed_page(
+        &mut store,
+        &rules,
+        BINDING,
+        "root",
+        Some(NEXT_SEAL),
+        "[98,62]",
+        Ok(&partial_page(&[deferred])),
+    )
+    .unwrap();
+    let later = r#"{"id":"later","name":"Monthly","folder":{},"parentReference":{"id":"folder"}}"#;
+    let result =
+        apply_checkpointed_page(&mut store, &rules, BINDING, "root", Some("[98,62]"), FINAL_SEAL, Ok(&page(&[later])));
+    assert!(matches!(result, Err(Error::Blocked(Blocked::UnresolvedParents))));
+    assert_eq!(read_checkpoint(&mut store, BINDING, "root").unwrap().as_deref(), Some("[98,62]"));
+    store
+        .read(|ops| {
+            assert!(ops.get_item("later")?.is_none());
+            assert_eq!(ops.get_item("folder")?.unwrap().parent_id.as_deref(), Some("root"));
+            assert_eq!(ops.orphan_missing_parents()?, ["later"]);
+            assert_eq!(ops.durable_commits()?, 2);
+            Ok(())
+        })
+        .unwrap();
 }

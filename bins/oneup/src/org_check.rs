@@ -3,10 +3,13 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
+use oneup_app::org_profile::OrgProfileStore;
 use oneup_graph::auth::{AuthAuthority, EphemeralTokenStore, OrganizationalUserId, TenantId};
 use oneup_graph::model::{CollectionPage, DriveKind};
 use oneup_graph::{Aimd, Auth, Graph, TokenStore};
 use serde_json::{Value, json};
+
+mod inventory;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -53,6 +56,8 @@ enum Check {
     },
     /// Check an initial drive-root inventory in memory
     Delta { drive_id: String },
+    /// Save and resume a read-only drive inventory in a named lab profile
+    Inventory { drive_id: String },
     /// Check cloud metadata for opening an Office file
     Office { drive_id: String, item_id: String },
 }
@@ -62,12 +67,17 @@ impl Check {
         match self {
             Self::Drive => oneup_graph::auth::READ_ONLY_SCOPE,
             Self::Sites { .. } | Self::Libraries { .. } => "Sites.Read.All offline_access",
-            Self::Folder { .. } | Self::Delta { .. } | Self::Office { .. } => "Files.Read.All offline_access",
+            Self::Folder { .. } | Self::Delta { .. } | Self::Inventory { .. } | Self::Office { .. } => {
+                "Files.Read.All offline_access"
+            }
         }
     }
 }
 
 pub async fn run(client_id: Option<&str>, args: &Args) -> Result<()> {
+    if matches!(args.check, Check::Inventory { .. }) && args.profile.is_none() {
+        bail!("inventory requires --profile and --user");
+    }
     let client_id = client_id
         .filter(|id| !id.trim().is_empty())
         .context("set ONEUP_CLIENT_ID or pass --client-id for the test app registration")?
@@ -76,11 +86,11 @@ pub async fn run(client_id: Option<&str>, args: &Args) -> Result<()> {
     if args.user.is_some() {
         scope.push_str(" User.Read");
     }
-    let store: Box<dyn TokenStore> = match &args.profile {
+    let profile = match &args.profile {
         Some(profile) => {
             let user = args.user.as_ref().context("pass --user for this lab profile")?;
             let namespace = oneup_sys::known::local_app_data()?.join("OneUpDriveOrgQualification");
-            Box::new(oneup_app::org_profile::OrgProfileStore::open(
+            Some(Arc::new(OrgProfileStore::open(
                 &namespace,
                 profile,
                 &args.tenant,
@@ -88,13 +98,17 @@ pub async fn run(client_id: Option<&str>, args: &Args) -> Result<()> {
                 &client_id,
                 &scope,
                 args.sign_in,
-            )?)
+            )?))
         }
+        None => None,
+    };
+    let store: Box<dyn TokenStore> = match &profile {
+        Some(profile) => Box::new(SharedProfile(Arc::clone(profile))),
         None => Box::new(EphemeralTokenStore::default()),
     };
     if args.forget {
         store.clear().context("Clearing the lab profile")?;
-        println!("Profile cleared.");
+        println!("Profile credentials cleared.");
         return Ok(());
     }
     let http = oneup_app::setup::http()?;
@@ -107,7 +121,33 @@ pub async fn run(client_id: Option<&str>, args: &Args) -> Result<()> {
     }
     let graph = Graph::new(http, Arc::new(auth), Aimd::new(1, 1));
     let mut output = std::io::stdout().lock();
-    check(&graph, &args.check, args.pages, &mut output).await
+    match &args.check {
+        Check::Inventory { drive_id } => {
+            let profile = profile.as_deref().context("pass --profile for this inventory")?;
+            inventory::run(&graph, profile, drive_id, args.pages, &mut output).await
+        }
+        other => check(&graph, other, args.pages, &mut output).await,
+    }
+}
+
+struct SharedProfile(Arc<OrgProfileStore>);
+
+impl TokenStore for SharedProfile {
+    fn load(&self) -> oneup_graph::Result<Option<String>> {
+        self.0.load()
+    }
+
+    fn save(&self, refresh_token: &str) -> oneup_graph::Result<()> {
+        self.0.save(refresh_token)
+    }
+
+    fn clear(&self) -> oneup_graph::Result<()> {
+        self.0.clear()
+    }
+
+    fn note_refused(&self, refused: bool) -> oneup_graph::Result<()> {
+        self.0.note_refused(refused)
+    }
 }
 
 fn profile_name(value: &str) -> Result<String, &'static str> {
@@ -188,21 +228,14 @@ async fn check(graph: &Graph, check: &Check, pages: u8, output: &mut impl std::i
             .await?;
         }
         Check::Delta { drive_id } => {
-            require_organizational_drive(graph, drive_id).await?;
-            let root = graph.drive_root(drive_id).await.map_err(safe_error)?;
-            if root.id.is_empty() || root.folder.is_none() || root.is_deleted() {
-                bail!("Graph did not return the requested drive's root folder");
-            }
+            let root_id = inventory_root(graph, drive_id).await?;
             let mut inventory = oneup_store::Store::open_in_memory()?;
             let rules = oneup_rules::ExcludeSet::none();
             let mut next = None;
             for _ in 0..pages {
-                let page = graph
-                    .drive_root_delta_page(drive_id, next.as_deref())
-                    .await
-                    .map_err(oneup_remote::organization::Blocked::from)?;
+                let page = graph.drive_root_delta_page(drive_id, next.as_deref()).await.map_err(delta_error)?;
                 let mut tally =
-                    oneup_remote::organization::apply_delta_page(&mut inventory, &rules, &root.id, Ok(&page))?;
+                    oneup_remote::organization::apply_delta_page(&mut inventory, &rules, &root_id, Ok(&page))?;
                 if page.next_link.is_none() {
                     let (root_present, orphans) = inventory.write(|ops| {
                         oneup_remote::ingest::resolve_local_orphans(ops, &rules, &mut tally)?;
@@ -229,6 +262,7 @@ async fn check(graph: &Graph, check: &Check, pages: u8, output: &mut impl std::i
                 }
             }
         }
+        Check::Inventory { .. } => bail!("inventory requires a named lab profile"),
         Check::Office { drive_id, item_id } => {
             let item = graph.organizational_office_item(drive_id, item_id).await.map_err(safe_error)?;
             let handler =
@@ -253,6 +287,22 @@ async fn require_organizational_drive(graph: &Graph, drive_id: &str) -> Result<(
         bail!("the requested drive is not the work or school drive or SharePoint library returned by Graph");
     }
     Ok(())
+}
+
+async fn inventory_root(graph: &Graph, drive_id: &str) -> Result<String> {
+    require_organizational_drive(graph, drive_id).await?;
+    let root = graph.drive_root(drive_id).await.map_err(safe_error)?;
+    if root.id.is_empty() || root.folder.is_none() || root.is_deleted() || !root.is_root() {
+        bail!("Graph did not return the requested drive's root folder");
+    }
+    Ok(root.id)
+}
+
+fn delta_error(error: oneup_graph::Error) -> anyhow::Error {
+    match error {
+        oneup_graph::Error::Invalid(_) => safe_error(error),
+        other => oneup_remote::organization::Blocked::from(other).into(),
+    }
 }
 
 async fn write_pages<T>(

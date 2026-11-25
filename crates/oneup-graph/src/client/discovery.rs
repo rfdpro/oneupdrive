@@ -1,10 +1,10 @@
 //! Read-only discovery and inventory for explicitly addressed drives and sites.
 
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use url::Url;
 
 use super::{Graph, PAGE_SIZE, Req, encode_segment};
-use crate::model::{CollectionPage, Drive, DriveItem, ITEM_SELECT, Page, Site};
+use crate::model::{CollectionPage, Drive, DriveItem, ITEM_SELECT, Page, ParentReference, Site};
 use crate::{Error, Result};
 
 mod office;
@@ -16,10 +16,44 @@ const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(serde::Deserialize)]
 struct InventoryPage {
-    #[serde(flatten)]
-    items: CollectionPage<DriveItem>,
+    value: Vec<InventoryItem>,
+    #[serde(rename = "@odata.nextLink")]
+    next_link: Option<String>,
     #[serde(rename = "@odata.deltaLink")]
     delta_link: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InventoryItem {
+    #[serde(flatten)]
+    item: DriveItem,
+    parent_reference: Option<InventoryParent>,
+    remote_item: Option<IgnoredAny>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InventoryParent {
+    #[serde(flatten)]
+    reference: ParentReference,
+    drive_id: Option<String>,
+}
+
+impl InventoryItem {
+    fn bind(mut self, drive_id: &str) -> Result<DriveItem> {
+        if self.remote_item.is_some() {
+            return Err(Error::Invalid("Graph returned a shortcut to a remote item"));
+        }
+        // The root has no parent. Sparse delta items may also omit the drive ID.
+        if let Some(parent) = self.parent_reference {
+            if parent.drive_id.as_deref().is_some_and(|id| id != drive_id) {
+                return Err(Error::Invalid("Graph returned an item from a different drive"));
+            }
+            self.item.parent_reference = Some(parent.reference);
+        }
+        Ok(self.item)
+    }
 }
 
 impl Graph {
@@ -35,10 +69,14 @@ impl Graph {
         self.discovery_get(&format!("{drive}?$select={DRIVE_SELECT}"), None, "drive lookup").await
     }
 
-    /// Root folder of the specified drive.
+    /// Root folder of the specified organizational drive.
     pub async fn drive_root(&self, drive_id: &str) -> Result<DriveItem> {
         let drive = self.discovery_drive_url(drive_id)?;
-        self.discovery_get(&format!("{drive}/root?$select={ITEM_SELECT}"), None, "drive root lookup").await
+        let root: InventoryItem = self
+            .discovery_get(&format!("{drive}/root?$select={ITEM_SELECT},remoteItem"), None, "drive root lookup")
+            .await
+            .map_err(inventory_error)?;
+        root.bind(drive_id)
     }
 
     /// A page of children in this drive. Pass the previous page's next link to continue.
@@ -54,17 +92,19 @@ impl Graph {
         self.discovery_get(&first, next, "drive folder listing").await
     }
 
-    /// A page of drive-root delta for inventory. A continuation comes from this drive's
-    /// previous page or completed inventory round.
+    /// A page of organizational drive-root delta for inventory. A continuation comes
+    /// from this drive's previous page or completed inventory round. A page with a
+    /// cross-drive parent or a remote item is held before its continuation is returned.
     pub async fn drive_root_delta_page(&self, drive_id: &str, next: Option<&str>) -> Result<Page> {
         let drive = self.discovery_drive_url(drive_id)?;
-        let first = format!("{drive}/root/delta?$top={PAGE_SIZE}&$select={ITEM_SELECT}");
-        let page: InventoryPage = self.discovery_get(&first, next, "drive inventory").await?;
+        let first = format!("{drive}/root/delta?$top={PAGE_SIZE}&$select={ITEM_SELECT},remoteItem");
+        let page: InventoryPage = self.discovery_get(&first, next, "drive inventory").await.map_err(inventory_error)?;
         let first = discovery_url(&first)?;
-        for link in page.items.next_link.iter().chain(&page.delta_link) {
+        for link in page.next_link.iter().chain(&page.delta_link) {
             discovery_continuation(&first, link)?;
         }
-        Ok(Page { value: page.items.value, next_link: page.items.next_link, delta_link: page.delta_link })
+        let value = page.value.into_iter().map(|entry| entry.bind(drive_id)).collect::<Result<_>>()?;
+        Ok(Page { value, next_link: page.next_link, delta_link: page.delta_link })
     }
 
     /// Look up a SharePoint site using its Graph site ID.
@@ -141,6 +181,14 @@ fn discovery_url(url: &str) -> Result<Url> {
     Url::parse(url).map_err(|_| Error::Invalid("invalid Graph discovery URL"))
 }
 
+fn inventory_error(error: Error) -> Error {
+    match error {
+        // A deserialization diagnostic can echo a value from Graph.
+        Error::Json(_) => Error::Invalid("invalid Graph drive inventory metadata"),
+        other => other,
+    }
+}
+
 fn discovery_continuation(first: &Url, next: &str) -> Result<Url> {
     let next = discovery_url(next)?;
     // The continuation's query is opaque. Its destination must be the same Graph
@@ -161,10 +209,27 @@ fn same_collection(first: &Url, next: &Url) -> bool {
         return true;
     }
     // Graph may leave path characters unescaped in links it constructs.
-    match (first.path_segments(), next.path_segments()) {
-        (Some(a), Some(b)) => a.map(decoded_segment).eq(b.map(decoded_segment)),
+    let (Some(mut first), Some(mut next)) = (first.path_segments(), next.path_segments()) else {
+        return false;
+    };
+    let same_action = match (first.next_back().and_then(decoded_segment), next.next_back().and_then(decoded_segment)) {
+        (Some(action), Some(continued)) => {
+            action == continued
+                // driveItem delta can put its token in the function path.
+                || (action == b"delta" && first.clone().next_back() == Some("root") && delta_token_action(&continued))
+        }
         _ => false,
-    }
+    };
+    same_action && first.map(decoded_segment).eq(next.map(decoded_segment))
+}
+
+fn delta_token_action(action: &[u8]) -> bool {
+    let Some(token) = action.strip_prefix(b"delta(token=").and_then(|arg| arg.strip_suffix(b")")) else {
+        return false;
+    };
+    let token = token.strip_prefix(b"'").and_then(|value| value.strip_suffix(b"'")).unwrap_or(token);
+    // Allow one opaque value without characters that could change the route or its arguments.
+    !token.is_empty() && token.iter().all(|b| b.is_ascii_alphanumeric() || b"-_.~+=".contains(b))
 }
 
 fn decoded_segment(mut segment: &str) -> Option<Vec<u8>> {
@@ -429,7 +494,10 @@ mod tests {
                     format!("/drives/b%21abc?$select={DRIVE_SELECT}"),
                     json!({"id":"b!abc", "name":"My drive", "driveType":"business"}),
                 ),
-                Reply::json(format!("/drives/b%21abc/root?$select={ITEM_SELECT}"), json!({"id":"root/id", "root":{}})),
+                Reply::json(
+                    format!("/drives/b%21abc/root?$select={ITEM_SELECT},remoteItem"),
+                    json!({"id":"root/id", "root":{}}),
+                ),
                 Reply::json(
                     format!("/drives/b%21abc/items/root%2Fid/children?$top=200&$select={CHILD_SELECT}"),
                     json!({"value":[{"id":"folder", "folder":{}}], "@odata.nextLink":format!("{base}{after}")}),
@@ -453,6 +521,24 @@ mod tests {
         let next = graph.drive_children_page(&drive.id, &root.id, first.next_link.as_deref()).await.unwrap();
         assert_eq!(next.value[0].size, Some(42));
         assert!(next.next_link.is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn work_drive_root_refuses_cross_drive_replies_and_shortcuts() {
+        let (graph, server) = fixture(|_| {
+            let path = format!("/drives/b%21abc/root?$select={ITEM_SELECT},remoteItem");
+            vec![
+                Reply::json(&path, json!({"id":"root", "root":{}, "parentReference":{"driveId":"private-drive"}})),
+                Reply::json(&path, json!({"id":"root", "root":{}, "remoteItem":{"id":"private-item"}})),
+            ]
+        })
+        .await;
+        for message in ["Graph returned an item from a different drive", "Graph returned a shortcut to a remote item"] {
+            let error = graph.drive_root("b!abc").await.unwrap_err();
+            assert_eq!(error.to_string(), message);
+            assert!(!format!("{error:?}").contains("private-"));
+        }
         server.await.unwrap();
     }
 
@@ -506,31 +592,129 @@ mod tests {
     #[tokio::test]
     async fn root_inventory_preserves_pages_and_stops_on_expiry_or_missing_items() {
         let (graph, server) = fixture(|base| {
-            let after = "/drives/b%21abc/root/delta?$skiptoken=page-2";
-            let cursor = "/drives/b%21abc/root/delta?token=complete";
+            let after = "/drives/b!abc/root/delta(token='page%2B2=')?$select=id";
+            let cursor = "/drives/b%21abc/root/delta%28token%3Dcomplete%29";
             vec![
                 Reply::json(
-                    format!("/drives/b%21abc/root/delta?$top={PAGE_SIZE}&$select={ITEM_SELECT}"),
-                    json!({"value":[{"id":"first"}], "@odata.nextLink":format!("{base}{after}")}),
+                    inventory_first_path(),
+                    json!({
+                        "value":[{"id":"root", "root":{}, "folder":{}}, {"id":"first", "parentReference":{"id":"root"}}],
+                        "@odata.nextLink":format!("{base}{after}")
+                    }),
                 ),
-                Reply::json(after, json!({"value":[{"id":"second"}], "@odata.deltaLink":format!("{base}{cursor}")})),
+                Reply::json(after, json!({
+                    "value":[{"id":"second", "parentReference":{"id":"root", "driveId":"b!abc"}, "remoteItem":null}],
+                    "@odata.deltaLink":format!("{base}{cursor}")
+                })),
                 Reply { status: "410 Gone", ..Reply::json(cursor, json!({"error":{"code":"resyncRequired"}})) },
                 Reply::json(cursor, json!({"@odata.deltaLink":format!("{base}{cursor}")})),
             ]
         })
         .await;
         let first = graph.drive_root_delta_page("b!abc", None).await.unwrap();
-        assert_eq!(first.value[0].id, "first");
+        assert!(first.value[0].is_root());
+        assert!(first.value[0].parent_reference.is_none());
+        assert_eq!(first.value[1].id, "first");
+        assert_eq!(first.value[1].parent_id(), Some("root"));
         assert!(first.delta_link.is_none());
         let next = graph.drive_root_delta_page("b!abc", first.next_link.as_deref()).await.unwrap();
         assert_eq!(next.value[0].id, "second");
+        assert_eq!(next.value[0].parent_id(), Some("root"));
         assert!(next.next_link.is_none());
         let other_drive = graph.drive_root_delta_page("b!other", next.delta_link.as_deref()).await.unwrap_err();
         assert!(matches!(other_drive, Error::Invalid(_)));
         let expired = graph.drive_root_delta_page("b!abc", next.delta_link.as_deref()).await.unwrap_err();
         assert_eq!(expired.status(), Some(410));
         let missing = graph.drive_root_delta_page("b!abc", next.delta_link.as_deref()).await.unwrap_err();
-        assert!(matches!(missing, Error::Json(_)));
+        assert_eq!(missing.to_string(), "invalid Graph drive inventory metadata");
+        server.await.unwrap();
+    }
+
+    fn inventory_first_path() -> String {
+        format!("/drives/b%21abc/root/delta?$top={PAGE_SIZE}&$select={ITEM_SELECT},remoteItem")
+    }
+
+    #[tokio::test]
+    async fn root_inventory_holds_cross_drive_rows_and_shortcuts_before_returning_links() {
+        let cases = [
+            (
+                json!({"id":"private-item-id", "parentReference":{"id":"root", "driveId":"private-other-drive"}}),
+                "Graph returned an item from a different drive",
+            ),
+            (
+                json!({
+                    "id":"private-item-id",
+                    "parentReference":{"id":"root", "driveId":"b!abc"},
+                    "remoteItem":{"id":"private-target-id", "webUrl":"https://private.sharepoint.com"}
+                }),
+                "Graph returned a shortcut to a remote item",
+            ),
+            (
+                json!({"id":"private-item-id", "parentReference":"private-malformed-parent"}),
+                "invalid Graph drive inventory metadata",
+            ),
+        ];
+        let (graph, server) = fixture(|base| {
+            cases
+                .iter()
+                .flat_map(|(item, _)| {
+                    ["@odata.nextLink", "@odata.deltaLink"].map(|link| {
+                        Reply::json(
+                            inventory_first_path(),
+                            json!({
+                                "value":[{"id":"allowed", "parentReference":{"id":"root", "driveId":"b!abc"}}, item],
+                                (link):format!("{base}/drives/b%21abc/root/delta?token=private-cursor")
+                            }),
+                        )
+                    })
+                })
+                .collect()
+        })
+        .await;
+        for (_, message) in cases {
+            for _ in 0..2 {
+                let error = graph.drive_root_delta_page("b!abc", None).await.unwrap_err();
+                assert_eq!(error.to_string(), message);
+                assert!(!format!("{error:?}").contains("private-"));
+            }
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn root_inventory_requires_returned_links_to_match_the_drive_root_delta_route() {
+        let routes = [
+            "/drives/b%21other/root/delta(token=private-cursor)",
+            "/drives/b%21abc/items/root/delta(token=private-cursor)",
+            "/drives/b%21abc/delta(token=private-cursor)",
+            "/me/drive/root/delta(token=private-cursor)",
+            "/drives/b%21abc/root/delta(token=private-cursor,other=x)",
+            "/drives/b%21abc/root/delta(token='private-cursor%2Fchildren')",
+            "/drives/b%21abc/root/delta(token='private-cursor')/children",
+            "/drives/b%21abc/root/delta(token='')",
+        ];
+        let (graph, server) = fixture(|base| {
+            routes
+                .into_iter()
+                .flat_map(|route| {
+                    ["@odata.nextLink", "@odata.deltaLink"].map(|link| {
+                        Reply::json(
+                            inventory_first_path(),
+                            json!({
+                                "value":[{"id":"root", "root":{}, "folder":{}}],
+                                (link):format!("{base}{route}?token=private-cursor")
+                            }),
+                        )
+                    })
+                })
+                .collect()
+        })
+        .await;
+        for _ in 0..routes.len() * 2 {
+            let error = graph.drive_root_delta_page("b!abc", None).await.unwrap_err();
+            assert_eq!(error.to_string(), "Graph continuation is outside the requested collection");
+            assert!(!format!("{error:?}").contains("private-cursor"));
+        }
         server.await.unwrap();
     }
 

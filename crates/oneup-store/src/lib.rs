@@ -352,6 +352,9 @@ pub struct Store {
     conn: Connection,
 }
 
+/// A lab inventory has the same schema as a sync store but a distinct file type.
+pub const QUALIFICATION_INVENTORY_APP_ID: [u8; 4] = *b"O1QI";
+
 /// Free pages [`Space::worth_compacting`] leaves alone: compacting costs a
 /// full copy, worth it only for a lot of space.
 pub const COMPACT_MIN_FREE: u64 = 64 << 20;
@@ -492,11 +495,33 @@ fn peek(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+fn open_existing_inventory(path: &Path) -> Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    Ok(Connection::open_with_flags(path, flags)?)
+}
+
 impl Store {
     /// Opens (creating if needed) the database. `cache_kib` bounds SQLite's
     /// page cache, which is how the memory profile reaches the store.
     pub fn open(path: &Path, cache_kib: u32) -> Result<Self> {
         Self::init(Connection::open(path)?, cache_kib)
+    }
+
+    /// Initializes an inventory in a reserved, empty file at an unpublished path. Close it so SQLite
+    /// writes the application ID into the main database header before publication.
+    pub fn provision_inventory(path: &Path, cache_kib: u32) -> Result<()> {
+        let store = Self::init(open_existing_inventory(path)?, cache_kib)?;
+        store.conn.pragma_update(None, "application_id", i32::from_be_bytes(QUALIFICATION_INVENTORY_APP_ID))?;
+        Ok(())
+    }
+
+    /// Opens an already provisioned qualification inventory. Its caller pins and
+    /// verifies ownership of the database and both WAL files before opening it.
+    /// Keep those files at their provisioned identities across clean exits, too.
+    pub fn open_claimed_inventory(path: &Path, cache_kib: u32) -> Result<Self> {
+        let conn = open_existing_inventory(path)?;
+        conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        Self::init(conn, cache_kib)
     }
 
     pub fn open_in_memory() -> Result<Self> {
@@ -661,7 +686,20 @@ impl Store {
     /// it was changes none), so without it a durable commit could leave the
     /// commits before it unflushed.
     pub fn write_durable<T>(&mut self, f: impl FnOnce(&Ops<'_>) -> Result<T>) -> Result<T> {
-        self.durably(|s| s.write(|o| o.count_durable().and_then(|()| f(o))))?
+        self.try_write_durable(f)
+    }
+
+    /// [`Store::write_durable`] with a caller-defined rollback error.
+    pub fn try_write_durable<T, E: From<Error>>(
+        &mut self,
+        f: impl FnOnce(&Ops<'_>) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        self.durably(|s| {
+            s.try_write(|ops| {
+                ops.count_durable()?;
+                f(ops)
+            })
+        })?
     }
 
     /// [`Store::try_write_now`], committed durably ([`Store::write_durable`]).
@@ -972,6 +1010,10 @@ impl Ops<'_> {
         Ok(self.c.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).optional()?)
     }
 
+    pub fn meta_has(&self, key: &str) -> Result<bool> {
+        Ok(self.c.prepare_cached("SELECT 1 FROM meta WHERE key = ?1")?.exists([key])?)
+    }
+
     pub fn meta_set(&self, key: &str, value: &str) -> Result<()> {
         self.c.execute(
             "INSERT INTO meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -1226,6 +1268,16 @@ impl Ops<'_> {
         row.map(fix_kind).transpose()
     }
 
+    /// Check for another root or parentless entry using the root and parent indexes.
+    pub fn has_other_remote_root(&self, id: &str) -> Result<bool> {
+        Ok(self.c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM remote_item WHERE kind = 2 AND id != ?1)
+                 OR EXISTS (SELECT 1 FROM remote_item WHERE parent_id IS NULL AND id != ?1)",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Search on demand with bounded result memory, including for regexes.
     pub fn remote_find_matching(
         &self,
@@ -1338,6 +1390,55 @@ impl Ops<'_> {
     }
 
     // ------------------------------------------------------------ orphans
+
+    /// Whether any placed or pruned remote entries are present.
+    pub fn has_remote_entries(&self) -> Result<bool> {
+        Ok(self.c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM remote_item) OR EXISTS (SELECT 1 FROM remote_pruned)",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Whether the database contains sync state disallowed in a dedicated inventory.
+    pub fn has_sync_state(&self) -> Result<bool> {
+        Ok(self.c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM cursor) OR EXISTS (SELECT 1 FROM enum_unit)
+                 OR EXISTS (SELECT 1 FROM local_root) OR EXISTS (SELECT 1 FROM local_item)
+                 OR EXISTS (SELECT 1 FROM synced_item) OR EXISTS (SELECT 1 FROM remote_gone)
+                 OR EXISTS (SELECT 1 FROM local_gone) OR EXISTS (SELECT 1 FROM remote_deleted_from)
+                 OR EXISTS (SELECT 1 FROM sharing_intent)",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn has_remote_orphans(&self) -> Result<bool> {
+        Ok(self.c.prepare_cached("SELECT 1 FROM remote_orphan")?.exists([])?)
+    }
+
+    /// One buffered child of a newly available parent, using the parent index.
+    pub fn first_remote_orphan_child(&self, parent_id: &str) -> Result<Option<RemoteRow>> {
+        let row = self
+            .c
+            .prepare_cached(&format!("SELECT {ITEM_COLS} FROM remote_orphan WHERE parent_id = ?1 LIMIT 1"))?
+            .query_row([parent_id], RemoteRow::from_row)
+            .optional()?;
+        row.map(fix_kind).transpose()
+    }
+
+    /// Follow a known folder's parent, even if the folder was pruned.
+    pub fn remote_parent_id(&self, id: &str) -> Result<Option<String>> {
+        let parent = self
+            .c
+            .prepare_cached(
+                "SELECT parent_id FROM remote_item WHERE id = ?1
+             UNION ALL SELECT parent_id FROM remote_pruned WHERE id = ?1 LIMIT 1",
+            )?
+            .query_row([id], |row| row.get::<_, Option<String>>(0))
+            .optional()?;
+        Ok(parent.flatten())
+    }
 
     /// Removes buffered metadata for an item superseded by a newer feed entry.
     pub fn forget_orphan(&self, id: &str) -> Result<()> {
