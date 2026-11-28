@@ -2,7 +2,7 @@
 
 Read this before changing anything. This file holds the rules for working in the repo; [`docs/architecture/`](docs/architecture/overview.md) describes the design.
 
-**The maintainer's private notes** (the plan and roadmap, current status and next steps, developer guides, spike reports and spike code, research) are not in the repository. They live in `private/` at the root of the main checkout, which git ignores (`.git/info/exclude`); from a worktree, the main checkout is the first entry of `git worktree list`. Start with `private/dev/HANDOFF.md` (status and next steps), `private/plan.md` (scope and roadmap) and `private/dev/` (building, testing, the app registration and the test account). If there is no `private/` folder, you're working from a public clone: these docs and the code are all there is.
+**Local rules:** if `AGENTS.local.md` exists next to this file, read it now. It holds the maintainer's rules for their own setup and adds to these. If it doesn't exist, you're working from a public clone: these docs and the code are all there is.
 
 ## What this project is
 OneUpDrive is a Rust replacement for the Windows OneDrive desktop sync client. It covers **OneDrive Personal only**, using Microsoft Graph as the storage API. It runs as a headless user-session agent (`oneupd`) plus a CLI (`oneup`) and an optional native tray.
@@ -14,7 +14,7 @@ Before any change that touches the filesystem, the network, the planner, the exe
 3. Deletions require *explicit evidence* (a USN delete record or a delta `deleted` facet). Never infer a deletion from absence without going through the safety gate.
 4. Every remote mutation uses `If-Match` eTag preconditions. Every local mutation opens the item by file ID and re-checks size + mtime (files) on that handle immediately before acting.
 5. If you can't prove a change is safe, add a test that proves it or don't make the change. Ask the maintainer.
-6. Tests and spikes must operate **only** on temp directories or dedicated test accounts. Never point code at a real user's OneDrive folder or real account data. Two exceptions: (a) a read-only diagnostic of a *copy* of a database, with explicit maintainer consent; (b) **read-only** spikes the *maintainer* runs on their own account (e.g. `graph-probe` in `private/spikes/code/`). Agents prepare these and hand over the commands; they don't run them. The maintainer's **test account** is the exception that makes live tests possible: agents may run `oneup` commands with `--data-dir "$env:LOCALAPPDATA\OneUpDrive-test"` (the folder holding `test-account.txt`, see `private/dev/azure-app-registration.md`) and with no other data folder. Never sign it in or out on the maintainer's behalf; the browser sign-in is theirs.
+6. Tests and spikes must operate **only** on temp directories or dedicated test accounts. Never point code at a real user's OneDrive folder or real account data. The one exception: a read-only diagnostic of a *copy* of a database, with the maintainer's explicit consent.
 
 ### Files On-Demand (Cloud Files API) rules: learned the hard way
 * **Never** call plain `CfDehydratePlaceholder`. Use the exclusive-handle → verify → `CfUpdatePlaceholder(DEHYDRATE | VERIFY_IN_SYNC)` sequence (data-safety invariant 11). The one variant: a vault's decrypted copy, verified by its keyed hash, overwritten with zeros through that same handle, then freed with `MARK_IN_SYNC` (invariants 19–20).
@@ -37,7 +37,7 @@ Before any change that touches the filesystem, the network, the planner, the exe
 Any new background behaviour must be pausable, prioritisable, explainable (`oneup explain`/activity log) and covered by config + CLI. Defaults are conservative.
 
 ## Code conventions
-* Rust stable, edition 2024, Cargo workspace. `crates/*` are libraries and `bins/*` are executables. The early spikes are standalone crates in `private/spikes/code/`, outside the workspace; production code never depends on them.
+* Rust stable, edition 2024, Cargo workspace. `crates/*` are libraries and `bins/*` are executables. Spike code stays outside the workspace; production code never depends on it.
 * Run `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` before finishing.
 * `unsafe` is allowed only in thin FFI wrappers (`oneup-ntfs`, `oneup-cfapi`, `oneup-sys`, and `oneup-shellext`, the Explorer COM extension), each block with a `// SAFETY:` comment. Keep the safe API above it small.
 * Errors: `thiserror` in libraries, `anyhow` only in binaries and spikes. No `unwrap()`/`expect()` on runtime data in library code.
@@ -63,11 +63,15 @@ Labels, buttons, statuses and CLI messages: short, direct, plain.
 * Honour `Retry-After` and throttling. Never hammer the service.
 * Never commit client secrets, tokens or personal account identifiers. The app is a public client (no secret). The client ID is configured locally (see `CONTRIBUTING.md`).
 
+## Commits and pull requests
+* Commit messages, PR titles and descriptions, and issue comments are public. **Never mention the machine the work was done on or its local install** in them: no local paths, drive letters, user or machine names, hardware, installed software, worktree or data-folder locations, or anything about someone's own files and accounts.
+* Describe the change and its evidence in general terms: "measured on a volume with 3M items", not where or on whose machine.
+
 ## Documentation duties
 * User-facing behaviour change ⇒ update `docs/user-guide/`, written for non-developers.
-* Architectural decision ⇒ update `docs/architecture/` (and `private/plan.md` if it changes scope or the roadmap). Architecture pages describe the design as it is now: no dates, phase numbers, version numbers or build history, and nothing personal about the maintainer's PC or data. History belongs in git and the private notes. The same goes for code comments: say what was measured and why it matters, never when or on whose machine.
-* Spike or research result ⇒ write it up in `private/spikes/` or `private/research/` with numbers and the date (spike code goes in `private/spikes/code/`); carry the conclusion (not the story) into `docs/architecture/`.
-* Status and next steps ⇒ update `private/dev/HANDOFF.md`. Developer guides (building, testing, the app registration) are in `private/dev/`; `CONTRIBUTING.md` keeps what an outside contributor needs.
+* Architectural decision ⇒ update `docs/architecture/`. Architecture pages describe the design as it is now: no dates, phase numbers, version numbers or build history, and nothing personal about anyone's PC or data. History belongs in git. The same goes for code comments: say what was measured and why it matters, never when or on whose machine.
+* Spike or research result ⇒ carry the conclusion (not the story) into `docs/architecture/`.
+* `CONTRIBUTING.md` keeps what an outside contributor needs.
 
 ## Platform notes
 * Windows 10 1809+ / Windows 11, x86_64 (ARM64 later). The dev shell may be PowerShell or Git Bash.
