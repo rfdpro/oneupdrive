@@ -822,7 +822,8 @@ struct Others<'a> {
 
 /// Another drive's ready catalog, and a thread reading its journal: a step
 /// of the scanned drive can take longer than a busy drive's journal keeps
-/// its records (measured: C:'s turned over during one of D:'s steps).
+/// its records (measured: a busy system drive's journal turned over during
+/// one step of another drive's scan).
 struct Followed {
     name: String,
     observer: Observer,
