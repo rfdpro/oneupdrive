@@ -59,3 +59,22 @@ fn office_launch_requires_the_expected_user_and_refuses_to_forget_sign_in() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("Opening an Office file requires --user"));
     }
 }
+
+#[test]
+fn organizational_write_check_requires_a_bound_profile_and_separate_sign_in() {
+    let sign_in = ["--user", "aabbccdd-1234-5678-9abc-123456789abc", "--profile", "lab", "--sign-in"];
+    for (options, expected) in [
+        (&[][..], "write-check requires --profile and --user"),
+        (&sign_in[..], "Sign in to the lab profile in a separate command"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_oneup"))
+            .env_remove("ONEUP_CLIENT_ID")
+            .args(["org-check", "--tenant", "11112222-3333-4444-aaaa-abcdef123456"])
+            .args(options)
+            .args(["write-check", "--drive-id", "fixture", "--run"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+    }
+}

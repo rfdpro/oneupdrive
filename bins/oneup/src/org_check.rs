@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 mod inventory;
 mod verify_file;
+mod write_check;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -77,6 +78,9 @@ enum Check {
         #[arg(long, value_enum)]
         open_in: Option<OfficeLaunch>,
     },
+    /// Test the sync engine's writes on synthetic content in a dedicated lab
+    #[command(name = "write-check")]
+    Writes(write_check::Args),
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -100,6 +104,7 @@ impl OfficeLaunch {
 impl Check {
     fn scope(&self) -> &'static str {
         match self {
+            Self::Writes(_) => "Files.ReadWrite.All Sites.ReadWrite.All offline_access",
             Self::Drive => oneup_graph::auth::READ_ONLY_SCOPE,
             Self::Sites { .. } | Self::Libraries { .. } => "Sites.Read.All offline_access",
             Self::Folder { .. }
@@ -115,10 +120,14 @@ pub async fn run(client_id: Option<&str>, args: &Args) -> Result<()> {
     if matches!(args.check, Check::Office { open_in: Some(_), .. }) && (args.user.is_none() || args.forget) {
         bail!("Opening an Office file requires --user and cannot be combined with --forget.");
     }
+    if matches!(&args.check, Check::Writes(check) if check.run && (args.sign_in || args.forget)) {
+        bail!("Sign in to the lab profile in a separate command before running write checks.");
+    }
     if args.profile.is_none() {
         match args.check {
             Check::Inventory { .. } => bail!("inventory requires --profile and --user"),
             Check::VerifyFile { .. } => bail!("verify-file requires --profile and --user"),
+            Check::Writes(_) => bail!("write-check requires --profile and --user"),
             _ => {}
         }
     }
@@ -164,6 +173,9 @@ pub async fn run(client_id: Option<&str>, args: &Args) -> Result<()> {
         sign_in(&auth).await?;
     }
     let graph = Graph::new(http, Arc::new(auth), Aimd::new(1, 1));
+    if let Check::Writes(check) = &args.check {
+        return write_check::run(graph, check).await;
+    }
     let mut output = std::io::stdout().lock();
     match &args.check {
         Check::Inventory { drive_id } => {
@@ -290,7 +302,9 @@ async fn check(graph: &Graph, check: &Check, pages: u8, output: &mut impl std::i
                 }
             }
         }
-        Check::Inventory { .. } | Check::VerifyFile { .. } => bail!("this check requires a named lab profile"),
+        Check::Inventory { .. } | Check::VerifyFile { .. } | Check::Writes(_) => {
+            bail!("this check requires a named lab profile")
+        }
         Check::Office { drive_id, item_id, open_in } => {
             let item = graph.organizational_office_item(drive_id, item_id).await.map_err(safe_error)?;
             let handler =

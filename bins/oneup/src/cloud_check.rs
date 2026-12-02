@@ -19,27 +19,61 @@ use oneup_sync::{RemoteId, RemotePre};
 
 use crate::test_account;
 
+mod replacement;
+
+pub(crate) enum Scenario {
+    Standard,
+    ReplacementRace,
+}
+
 /// Runs the check. `dir` must be a test-account data folder whose sign-in
 /// still reaches the drive recorded in its marker.
 pub async fn run(dir: &std::path::Path, graph: Arc<Graph>) -> Result<()> {
     guard(dir, &graph).await?;
-
     let root = graph.root().await?;
+    run_in(graph, &root.id, Scenario::Standard).await
+}
+
+/// Exercises the production cloud adapter inside a new synthetic folder.
+/// The caller has verified a dedicated test destination.
+pub(crate) async fn run_in(graph: Arc<Graph>, parent: &str, scenario: Scenario) -> Result<()> {
     let cloud = GraphCloud::new(Arc::clone(&graph));
     let name = format!("oneup-cloud-check-{:08x}", rand_u32());
-    let top = cloud.mkdir(&RemoteId(root.id.clone()), &name).await.map_err(|e| anyhow::anyhow!("{e}"))?;
     println!("Working in /{name}");
+    let top = cloud.mkdir(&RemoteId(parent.to_owned()), &name).await.map_err(other)?;
+    ensure!(
+        top.kind == oneup_store::Kind::Folder && top.parent_id.as_deref() == Some(parent) && top.name == name,
+        "The new fixture folder could not be verified"
+    );
 
-    let result = steps(&graph, &cloud, &top).await;
+    let result = match scenario {
+        Scenario::Standard => steps(&graph, &cloud, &top).await,
+        Scenario::ReplacementRace => replacement::run(&graph, &cloud, &top).await,
+    };
 
     // Clean up whatever the steps left. The check folder is ours and was
     // created moments ago, so deleting it with its contents is intended;
     // it goes to the test account's recycle bin.
     let cleanup = match graph.item(&top.id).await {
-        Ok(Some(now)) => match graph.delete_item(&now.id, now.e_tag.as_deref().unwrap_or_default()).await {
-            Ok(()) => Ok(()),
-            Err(e) => Err(anyhow::anyhow!("removing /{name}: {e}")),
-        },
+        Ok(Some(now))
+            if now.id == top.id
+                && now.parent_id() == Some(parent)
+                && now.is_folder()
+                && now.name.as_deref() == Some(&name) =>
+        {
+            match now.e_tag.as_deref().filter(|tag| !tag.is_empty()) {
+                Some(etag) => {
+                    async {
+                        graph.delete_item(&top.id, etag).await.context("Removing the synthetic fixture folder")?;
+                        ensure!(graph.item(&top.id).await?.is_none(), "The synthetic fixture folder is still present");
+                        Ok(())
+                    }
+                    .await
+                }
+                None => Err(anyhow::anyhow!("the fixture folder has no current eTag")),
+            }
+        }
+        Ok(Some(_)) => Err(anyhow::anyhow!("the fixture folder no longer matches the one created")),
         Ok(None) => Ok(()),
         Err(e) => Err(anyhow::anyhow!("looking up /{name}: {e}")),
     };
