@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "OneUpDrive Microsoft 365 community report",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "run_id", "build_commit", "account_kind", "environment", "summary", "results"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "run_id": { "type": "string", "pattern": "^[a-f0-9]{32}$" },
+    "build_commit": { "type": ["string", "null"], "pattern": "^[a-f0-9]{40}$" },
+    "account_kind": { "enum": ["Unspecified", "Work", "School", "Guest"] },
+    "environment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["windows_build", "windows_kind", "is_64_bit", "remote_desktop"],
+      "properties": {
+        "windows_build": { "$ref": "#/$defs/count" },
+        "windows_kind": { "enum": ["client", "server", "unknown"] },
+        "is_64_bit": { "type": "boolean" },
+        "remote_desktop": { "type": "boolean" }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pass", "fail", "skipped", "blocked", "unsupported"],
+      "properties": {
+        "pass": { "$ref": "#/$defs/count" },
+        "fail": { "$ref": "#/$defs/count" },
+        "skipped": { "$ref": "#/$defs/count" },
+        "blocked": { "$ref": "#/$defs/count" },
+        "unsupported": { "$ref": "#/$defs/count" }
+      }
+    },
+    "results": {
+      "type": "array",
+      "maxItems": 80,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "status", "reason", "duration_ms"],
+        "properties": {
+          "id": { "$ref": "#/$defs/code" },
+          "status": { "enum": ["pass", "fail", "skipped", "blocked", "unsupported"] },
+          "reason": { "$ref": "#/$defs/code" },
+          "duration_ms": { "$ref": "#/$defs/count" },
+          "metrics": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "item_count": { "$ref": "#/$defs/count" },
+              "page_count": { "$ref": "#/$defs/count" },
+              "verified_bytes": { "$ref": "#/$defs/count", "maximum": 67108864 },
+              "more": { "type": "boolean" },
+              "browser": { "type": "boolean" },
+              "webdav": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "code": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$" },
+    "count": { "type": "integer", "minimum": 0 }
+  }
+}

@@ -1,0 +1,58 @@
+name: Microsoft 365 community test build
+
+on:
+  push:
+    branches: [test/microsoft365-community]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build CLI
+        run: cargo build --locked --release -p oneup --bin oneup
+
+      - name: Test the community runner offline
+        run: >-
+          powershell -NoProfile -ExecutionPolicy Bypass -File packaging/powershell/test-microsoft365-community.ps1
+          -CliPath (Join-Path $env:GITHUB_WORKSPACE 'target/release/oneup.exe')
+
+      - name: Stage community bundle
+        shell: pwsh
+        run: |
+          $bundle = Join-Path $env:RUNNER_TEMP 'oneupdrive-microsoft365-community'
+          New-Item -ItemType Directory -Path $bundle | Out-Null
+          Copy-Item -LiteralPath 'target/release/oneup.exe', 'packaging/powershell/microsoft365-community.ps1', 'packaging/powershell/microsoft365-community-report.schema.json', 'LICENSE', 'THIRD-PARTY-NOTICES.txt' -Destination $bundle
+          Copy-Item -LiteralPath 'docs/user-guide/microsoft365-community-testing.md' -Destination (Join-Path $bundle 'README.md')
+          Set-Content -LiteralPath (Join-Path $bundle 'BUILD-COMMIT.txt') -Value $env:GITHUB_SHA -Encoding ascii
+
+      - name: Check the bundled launch command
+        shell: pwsh
+        run: |
+          $bundle = Join-Path $env:RUNNER_TEMP 'oneupdrive-microsoft365-community'
+          $reportPath = Join-Path $env:RUNNER_TEMP 'm365-bundle-smoke.json'
+          Push-Location $bundle
+          try {
+            powershell -NoProfile -ExecutionPolicy Bypass -File .\microsoft365-community.ps1 -NoPrompt -ReportPath $reportPath
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
+            if ($report.schema_version -ne 1 -or $report.summary.pass -ne 4 -or $report.summary.fail -ne 0 -or $report.build_commit -ne $env:GITHUB_SHA) {
+              throw 'The bundled runner failed its offline checks.'
+            }
+          } finally {
+            Pop-Location
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oneupdrive-microsoft365-community-windows-x64
+          path: ${{ runner.temp }}/oneupdrive-microsoft365-community/
+          if-no-files-found: error
