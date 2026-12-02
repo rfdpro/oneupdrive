@@ -1770,6 +1770,10 @@ fn main() -> Result<()> {
 
 async fn run() -> Result<()> {
     setup::tls();
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "org-pilot") {
+        let args = oneup_app::org_pilot::Args::parse_from(std::env::args_os().skip(1));
+        return oneup_app::org_pilot::run(args).await;
+    }
     let cli = Cli::parse();
     let level = match cli.verbose {
         0 => "warn",

@@ -120,6 +120,9 @@ struct Args {
     /// pair it once with `oneup sync <folder> --remote <path>` first)
     #[arg(long)]
     data_dir: PathBuf,
+    /// Use a bound organizational pilot workspace
+    #[arg(long, hide = true)]
+    org_pilot: bool,
     /// App registration client ID [default: the one the test account was signed in with]
     #[arg(long, env = "ONEUP_CLIENT_ID", hide_env_values = true)]
     client_id: Option<String>,
@@ -190,7 +193,7 @@ impl Stop {
 // round runs. Blocking-pool threads (rescans, opening the store) end after
 // 10 s idle.
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() -> Result<()> {
+async fn run_main() -> Result<()> {
     oneup_app::setup::tls();
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "org-view") {
         let args = oneup_app::org_view::Args::parse_from(std::env::args_os().skip(1));
@@ -216,6 +219,18 @@ async fn main() -> Result<()> {
         }
     }
     result
+}
+
+fn main() -> Result<()> {
+    if std::env::args_os().any(|arg| arg == "--org-pilot") {
+        // The engine's debug-build future exceeds Windows' default main stack.
+        return std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(run_main)?
+            .join()
+            .unwrap_or_else(|_| anyhow::bail!("The organizational pilot agent panicked."));
+    }
+    run_main()
 }
 
 fn init_tracing(level: &str) {
@@ -253,12 +268,23 @@ static LOCKED: AtomicBool = AtomicBool::new(false);
 async fn run(args: Args) -> Result<()> {
     // ---- checks that no retry can fix
     let dir = &args.data_dir;
-    setup::require_test_account(dir)?;
+    let pilot = if args.org_pilot {
+        Some(oneup_app::org_pilot::Pilot::open(dir)?)
+    } else {
+        anyhow::ensure!(!oneup_app::org_pilot::is_pilot(dir)?, "Use --org-pilot for the organizational lab pair.");
+        setup::require_test_account(dir)?;
+        None
+    };
     let _lock = DirLock::acquire(dir)?;
+    if let Some(pilot) = &pilot {
+        pilot.verify_agent_pair()?;
+    }
     LOCKED.store(true, Relaxed);
     problem::clear_stopped(dir);
     // So Explorer's commands can find this data folder from a file's path.
-    oneup_app::datafolders::record(dir);
+    if pilot.is_none() {
+        oneup_app::datafolders::record(dir);
+    }
     // A vault pair (oneup_app::vaultpair) syncs only while unlocked.
     let key = if oneup_app::vaultpair::is_vault_dir(dir) {
         if !args.key_stdin {
@@ -268,16 +294,21 @@ async fn run(args: Args) -> Result<()> {
     } else {
         None
     };
-    let http = setup::http()?;
-    let auth = setup::auth(dir, args.client_id.as_deref(), &http)?;
-    if !auth.is_signed_in()? {
-        return Err(oneup_graph::Error::NotSignedIn.into());
-    }
     // How it uses the PC (config.toml [agent]): memory and priority are
     // read once here; the bandwidth caps every round.
     let settings = oneup_app::config::kept(dir, oneup_app::config::load_agent(dir))?;
     // An extra folder pair lists only its own folder (oneup_app::pairs).
-    let graph = Arc::new(oneup_app::pairs::scoped(dir, Graph::new(http, auth, settings.requests()))?);
+    let graph = match &pilot {
+        Some(pilot) => pilot.graph(settings.requests()).await?,
+        None => {
+            let http = setup::http()?;
+            let auth = setup::auth(dir, args.client_id.as_deref(), &http)?;
+            if !auth.is_signed_in()? {
+                return Err(oneup_graph::Error::NotSignedIn.into());
+            }
+            Arc::new(oneup_app::pairs::scoped(dir, Graph::new(http, auth, settings.requests()))?)
+        }
+    };
     let priority_set = match oneup_sys::priority::set_background(settings.background) {
         Ok(()) => true,
         Err(e) => {
@@ -405,7 +436,9 @@ async fn run(args: Args) -> Result<()> {
     }
 
     // Explorer's status flyout, for a folder registered with the shell.
-    let flyout = {
+    let flyout = if pilot.is_some() {
+        None
+    } else {
         let token = setup::open_store(dir, 1024)?.read(|o| o.meta_get("sync.token"))?;
         token.map(|t| tokio::spawn(publish_flyout(dir.clone(), t, Arc::clone(&control), Arc::clone(&graph))))
     };
@@ -700,7 +733,9 @@ async fn agent(
     if store.read(|o| o.meta_get(KEY_PRESET))?.is_none() {
         anyhow::bail!("no exclusion choice recorded; run `oneup sync` once first");
     }
-    prepare_registration(dir, &store).await;
+    if !graph.holds_scoped_removals() {
+        prepare_registration(dir, &store).await;
+    }
     // What listing skips; each round works it out again from the rules.
     let rules = oneup_app::config::load_rules(dir, &store)?.rule_set()?.pruning();
     let (_, engine) = match key {

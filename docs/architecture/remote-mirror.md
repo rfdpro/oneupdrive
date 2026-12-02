@@ -100,6 +100,8 @@ When Windows requests file content, the provider matches the placeholder to the 
 
 The organizational inventory takes its changes from the drive-root feed. A folder-scoped feed can report a move outside the selected folder with a `deleted` facet even though the item is still live elsewhere on the drive. The lab verifier checks that result against the drive-root feed, which reports the same item ID with its new parent. A folder-scoped tombstone provides evidence about membership in that folder. [Microsoft Graph change tracking](https://learn.microsoft.com/en-us/graph/api/driveitem-delta?view=graph-rest-1.0)
 
+The two-way lab pilot binds the test account, drive, synthetic folder, and both temporary directory identities in a DPAPI manifest. The sync database records the digest of that binding. The normal mirror reads the selected folder and checks continuation destinations. A scoped tombstone removes rows from the mirror without adding remote deletion or restore evidence. The normal planner can then hold the local replica as missing from the remote view. Files On-Demand uses the same registration, planner, and hydrator as the Personal agent.
+
 ## Testing
 `crates/oneup-remote/tests/mirror.rs` runs the real engine against an in-memory fake OneDrive. The fake reproduces Graph's measured behaviour: paging, re-emitted folders, current-state deltas, moved folders without contents, top-only deletes. It can also scramble delivery order and fail mid-run.
 

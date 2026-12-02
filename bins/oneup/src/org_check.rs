@@ -165,6 +165,13 @@ pub async fn run(client_id: Option<&str>, args: &Args) -> Result<()> {
         return Ok(());
     }
     let http = oneup_app::setup::http()?;
+    let pilot_account =
+        args.profile.as_ref().zip(args.user.as_ref()).map(|(profile, user)| oneup_app::org_pilot::Account {
+            client: client_id.clone(),
+            tenant: args.tenant.to_string(),
+            user: user.to_string(),
+            profile: profile.clone(),
+        });
     let auth = match &args.user {
         Some(user) => Auth::new_for_organizational_user(client_id, &scope, store, args.tenant.clone(), user.clone()),
         None => Auth::new_with_authority(client_id, &scope, store, AuthAuthority::Tenant(args.tenant.clone())),
@@ -174,7 +181,7 @@ pub async fn run(client_id: Option<&str>, args: &Args) -> Result<()> {
     }
     let graph = Graph::new(http, Arc::new(auth), Aimd::new(1, 1));
     if let Check::Writes(check) = &args.check {
-        return write_check::run(graph, check).await;
+        return write_check::run(graph, check, pilot_account).await;
     }
     let mut output = std::io::stdout().lock();
     match &args.check {

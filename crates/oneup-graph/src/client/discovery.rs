@@ -111,6 +111,25 @@ impl Graph {
         self.drive_delta_at(&first, drive_id, next).await
     }
 
+    pub(super) async fn pilot_mirror_page(&self, drive: &str, link: &str) -> Result<Page> {
+        let invalid = || Error::Invalid("Invalid organizational pilot mirror address");
+        let url = discovery_url(link)?;
+        let mut parts = url.path_segments().ok_or_else(invalid)?.rev();
+        let action = parts.next().and_then(decoded_segment).ok_or_else(invalid)?;
+        let id = parts.next().and_then(decoded_segment).ok_or_else(invalid)?;
+        let id = std::str::from_utf8(&id).map_err(|_| invalid())?;
+        let endpoint = match action.as_slice() {
+            b"children" => "children",
+            b"delta" => "delta",
+            action if delta_token_action(action) => "delta",
+            _ => return Err(invalid()),
+        };
+        let drive_url = self.discovery_drive_url(drive)?;
+        let item = discovery_id(id)?;
+        let first = format!("{drive_url}/items/{item}/{endpoint}");
+        self.drive_delta_at(&first, drive, Some(link)).await
+    }
+
     async fn drive_delta_at(&self, first: &str, drive_id: &str, next: Option<&str>) -> Result<Page> {
         let page: InventoryPage = self.discovery_get(first, next, "drive inventory").await.map_err(inventory_error)?;
         let first = discovery_url(first)?;
@@ -660,6 +679,25 @@ mod tests {
         let bookmark = graph.probe_folder_delta("d", "folder", None).await.unwrap().delta_link.unwrap();
         assert!(matches!(graph.probe_folder_delta("d", "other", Some(&bookmark)).await, Err(Error::Invalid(_))));
         assert!(matches!(graph.probe_folder_delta("d", "folder", None).await, Err(Error::Invalid(_))));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pilot_mirror_can_only_read_its_addressed_drive() {
+        let (graph, server) = fixture(|base| {
+            vec![Reply::json(
+                format!("/drives/d/items/folder/children?$top={PAGE_SIZE}&$select={ITEM_SELECT},remoteItem"),
+                json!({"value": [], "@odata.nextLink":format!(
+                    "{base}/drives/other/items/folder/children?skiptoken=outside"
+                )}),
+            )]
+        })
+        .await;
+        let graph = graph.organizational_pilot("d", "folder");
+        let valid = graph.children_url("folder");
+        let foreign = valid.replace("/drives/d/", "/drives/other/");
+        assert!(matches!(graph.page(&foreign).await, Err(Error::Invalid(_))));
+        assert!(matches!(graph.page(&valid).await, Err(Error::Invalid(_))));
         server.await.unwrap();
     }
 

@@ -45,6 +45,7 @@ pub mod network;
 pub mod officeint;
 pub mod officeopen;
 pub mod ondemand;
+pub mod org_pilot;
 pub mod org_profile;
 pub mod org_read;
 pub mod org_view;

@@ -1205,6 +1205,17 @@ impl Ops<'_> {
         self.load_subtree(id)?;
         self.note_remote_subtree_deleted()?;
         self.note_gone_subtree()?;
+        self.remove_loaded_remote_rows()
+    }
+
+    /// Removes a subtree from the mirror when the feed lost visibility of it.
+    /// Synced records retain their linkage without deletion or restore evidence.
+    pub fn forget_remote_subtree(&self, id: &str) -> Result<usize> {
+        self.load_subtree(id)?;
+        self.remove_loaded_remote_rows()
+    }
+
+    fn remove_loaded_remote_rows(&self) -> Result<usize> {
         self.c.execute(
             "DELETE FROM remote_pruned WHERE id IN (
                  WITH RECURSIVE ps(id) AS (

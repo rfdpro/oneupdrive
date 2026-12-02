@@ -35,3 +35,16 @@ For a test Word, Excel, or PowerPoint document, set `$item` to its item ID. Run 
 ```
 
 Use `--open-in browser` to open the verified web address instead. A direct file address must be available from Graph for the selected option. If you want to reuse a saved credential, use a separate named profile or stop its Explorer view first.
+
+## Try two-way sync in a lab
+
+Use a dedicated test account with delegated write access and an empty test library or folder. The pilot creates a temporary Windows workspace and a synthetic folder in the chosen drive. Use the pilot's `files` subfolder for test files. The commands below assume a saved organizational profile from `org-check --sign-in write-check` and development builds of `oneup.exe` and `oneupd.exe`.
+
+```powershell
+$pilot = .\target\debug\oneup.exe org-check --tenant $tenant --user $user --profile $profile write-check --drive-id $drive --run --prepare-pilot | ConvertFrom-Json
+.\target\debug\oneup.exe org-pilot --data-dir $pilot.workspace preview
+.\target\debug\oneup.exe org-pilot --data-dir $pilot.workspace pair --on-demand
+.\target\debug\oneupd.exe --data-dir $pilot.workspace --org-pilot
+```
+
+The normal background agent handles synchronization in the pilot folder. It holds local copies when a change says that an item disappeared from the selected folder. To finish, stop the pilot agent with **Ctrl+C**, then use `org-pilot --data-dir $pilot.workspace offline` to turn off Files On-Demand and `org-pilot --data-dir $pilot.workspace cleanup` to recycle the synthetic cloud folder. Keep or remove your temporary local test workspace after reviewing its files.

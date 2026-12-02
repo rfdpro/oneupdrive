@@ -16,6 +16,9 @@ use crate::{Error, Result};
 /// The remote operations the mirror needs. Implemented by
 /// [`oneup_graph::Graph`], and by an in-memory fake in tests.
 pub trait RemoteApi: Send + Sync + 'static {
+    fn holds_scoped_removals(&self) -> bool {
+        false
+    }
     fn root(&self) -> impl Future<Output = oneup_graph::Result<DriveItem>> + Send;
     /// `None` if the item no longer exists.
     fn item(&self, id: &str) -> impl Future<Output = oneup_graph::Result<Option<DriveItem>>> + Send;
@@ -27,6 +30,9 @@ pub trait RemoteApi: Send + Sync + 'static {
 }
 
 impl RemoteApi for oneup_graph::Graph {
+    fn holds_scoped_removals(&self) -> bool {
+        oneup_graph::Graph::holds_scoped_removals(self)
+    }
     async fn root(&self) -> oneup_graph::Result<DriveItem> {
         oneup_graph::Graph::root(self).await
     }
@@ -48,6 +54,24 @@ impl RemoteApi for oneup_graph::Graph {
     fn delta_by_path_url(&self, path: &str) -> String {
         oneup_graph::Graph::delta_by_path_url(self, path)
     }
+}
+
+fn apply_change(
+    ops: &Ops<'_>,
+    rules: &ExcludeSet,
+    mode: Mode,
+    item: &DriveItem,
+    hold_scoped: bool,
+    tally: &mut Tally,
+) -> oneup_store::Result<()> {
+    if hold_scoped && item.is_deleted() {
+        if ops.remote_root()?.is_some_and(|root| root.id == item.id) {
+            return Err(oneup_store::Error::Corrupt("the organizational pilot lost its remote folder".into()));
+        }
+        ops.forget_remote_subtree(&item.id)?;
+        return Ok(());
+    }
+    ingest::apply(ops, rules, mode, item, tally)
 }
 
 #[derive(Debug, Clone)]
@@ -423,6 +447,7 @@ impl<A: RemoteApi> Mirror<A> {
                 }
                 let fetched = self.api.item(&pid).await?;
                 let rules = self.cfg.rules.clone();
+                let hold = self.api.holds_scoped_removals();
                 Self::db(&self.store, move |s| {
                     s.write(|o| match fetched {
                         // The parent is gone, so whatever waited on it is gone too.
@@ -431,7 +456,7 @@ impl<A: RemoteApi> Mirror<A> {
                         // delivers its contents, so it is always fully enumerated.
                         Some(item) => {
                             let mut t = Tally::default();
-                            ingest::apply(o, &rules, Mode::CatchUp, &item, &mut t)?;
+                            apply_change(o, &rules, Mode::CatchUp, &item, hold, &mut t)?;
                             for id in &t.needs_enumeration {
                                 requeue_enumeration(o, id)?;
                             }
@@ -465,11 +490,12 @@ impl<A: RemoteApi> Mirror<A> {
             let (next, delta) = (page.next_link.clone(), page.delta_link.clone());
             let n = page.value.len();
             let rules = self.cfg.rules.clone();
+            let hold = self.api.holds_scoped_removals();
             let t = Self::db(&self.store, move |s| {
                 s.write(|o| {
                     let mut t = Tally::default();
                     for it in &page.value {
-                        ingest::apply(o, &rules, Mode::CatchUp, it, &mut t)?;
+                        apply_change(o, &rules, Mode::CatchUp, it, hold, &mut t)?;
                     }
                     for id in &t.needs_enumeration {
                         requeue_enumeration(o, id)?;
@@ -606,11 +632,12 @@ async fn run_unit<A: RemoteApi>(
         let n = page.value.len();
         let (cfg2, fid, unit2) = (Arc::clone(&cfg), id.clone(), unit.clone());
         let next2 = next.clone();
+        let hold = api.holds_scoped_removals();
         let t = Mirror::<A>::db(&store, move |s| {
             s.write(|o| {
                 let mut t = Tally::default();
                 for it in &page.value {
-                    ingest::apply(o, &cfg2.rules, Mode::Enumerate, it, &mut t)?;
+                    apply_change(o, &cfg2.rules, Mode::Enumerate, it, hold, &mut t)?;
                 }
                 // A folder that comes back from a pruned/excluded state may have
                 // had children dropped earlier in this same stream (delivery order

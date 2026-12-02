@@ -52,6 +52,7 @@ pub struct Graph {
     /// if only a folder is synced ([`Graph::scoped`]).
     drive: String,
     scope: Option<String>,
+    pilot_drive: Option<String>,
     /// Where Graph is: [`GRAPH`], or a loopback server in tests.
     base: String,
     pub stats: NetStats,
@@ -865,6 +866,7 @@ impl Graph {
             no_redirect: std::sync::OnceLock::new(),
             drive: "/me/drive".into(),
             scope: None,
+            pilot_drive: None,
             base: GRAPH.into(),
             fragment_cap: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -893,6 +895,17 @@ impl Graph {
         }
         self.scope = Some(root.to_string());
         self
+    }
+
+    /// Explicit organizational folder for the sync pilot.
+    #[must_use]
+    pub fn organizational_pilot(mut self, drive: &str, folder: &str) -> Self {
+        self.pilot_drive = Some(drive.to_owned());
+        self.scoped(Some(drive), folder)
+    }
+
+    pub fn holds_scoped_removals(&self) -> bool {
+        self.pilot_drive.is_some()
     }
 
     /// The scope's root folder, if the client is [`Graph::scoped`].
@@ -1191,7 +1204,10 @@ impl Graph {
     }
 
     pub async fn page(&self, url: &str) -> Result<Page> {
-        let mut page: Page = self.get(url).await?;
+        let mut page: Page = match &self.pilot_drive {
+            Some(drive) => self.pilot_mirror_page(drive, url).await?,
+            None => self.get(url).await?,
+        };
         if self.scope.is_some() {
             page.value = page.value.into_iter().map(|it| self.rooted(it)).collect();
         }
@@ -1214,8 +1230,12 @@ impl Graph {
     pub async fn root(&self) -> Result<DriveItem> {
         match &self.scope {
             Some(id) => {
-                let it =
-                    self.get(&format!("{}/items/{}?$select={ITEM_SELECT}", self.drive_url(), encode_id(id))).await?;
+                let it = match &self.pilot_drive {
+                    Some(drive) => self.organizational_folder(drive, id).await?,
+                    None => {
+                        self.get(&format!("{}/items/{}?$select={ITEM_SELECT}", self.drive_url(), encode_id(id))).await?
+                    }
+                };
                 Ok(self.rooted(it))
             }
             None => self.get(&format!("{}/root?$select={ITEM_SELECT}", self.drive_url())).await,
@@ -1244,6 +1264,29 @@ impl Graph {
 
     /// `None` if the item no longer exists.
     pub async fn item(&self, id: &str) -> Result<Option<DriveItem>> {
+        if let (Some(drive), Some(root)) = (&self.pilot_drive, &self.scope) {
+            let mut current = id.to_owned();
+            let mut inspected = None;
+            for _ in 0..256 {
+                if current == *root && inspected.is_some() {
+                    return Ok(inspected);
+                }
+                let item = match self.organizational_item(drive, &current).await {
+                    Ok(item) => item,
+                    Err(error) if error.status() == Some(404) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                if current == *root {
+                    return Ok(Some(self.rooted(item)));
+                }
+                let Some(parent) = item.parent_id() else { return Ok(None) };
+                current = parent.to_owned();
+                if inspected.is_none() {
+                    inspected = Some(item);
+                }
+            }
+            return Err(Error::Invalid("The organizational pilot item ancestry could not be verified"));
+        }
         match self.get(&format!("{}/items/{}?$select={ITEM_SELECT}", self.drive_url(), encode_id(id))).await {
             Ok(it) => Ok(Some(self.rooted(it))),
             Err(e) if e.status() == Some(404) => Ok(None),
@@ -1538,12 +1581,22 @@ impl Graph {
 
     /// First page URL for a folder's direct children.
     pub fn children_url(&self, folder_id: &str) -> String {
-        format!("{}/items/{}/children?$top={PAGE_SIZE}&$select={ITEM_SELECT}", self.drive_url(), encode_id(folder_id))
+        let extra = if self.pilot_drive.is_some() { ",remoteItem" } else { "" };
+        format!(
+            "{}/items/{}/children?$top={PAGE_SIZE}&$select={ITEM_SELECT}{extra}",
+            self.drive_url(),
+            encode_id(folder_id)
+        )
     }
 
     /// First page URL for a folder-scoped delta, addressed by id.
     pub fn delta_by_id_url(&self, folder_id: &str) -> String {
-        format!("{}/items/{}/delta?$top={PAGE_SIZE}&$select={ITEM_SELECT}", self.drive_url(), encode_id(folder_id))
+        let extra = if self.pilot_drive.is_some() { ",remoteItem" } else { "" };
+        format!(
+            "{}/items/{}/delta?$top={PAGE_SIZE}&$select={ITEM_SELECT}{extra}",
+            self.drive_url(),
+            encode_id(folder_id)
+        )
     }
 
     /// First page URL for a folder-scoped delta, addressed by path
@@ -1562,7 +1615,10 @@ impl Graph {
 
     /// A deltaLink for "now" without enumerating anything.
     pub async fn latest_cursor(&self) -> Result<String> {
-        let page = self.page(&format!("{}/delta?token=latest", self.top_url())).await?;
+        let page = match (&self.pilot_drive, &self.scope) {
+            (Some(drive), Some(folder)) => self.probe_folder_delta(drive, folder, None).await?,
+            _ => self.page(&format!("{}/delta?token=latest", self.top_url())).await?,
+        };
         page.delta_link.ok_or_else(|| Error::Auth("token=latest returned no deltaLink".into()))
     }
 }

@@ -1189,6 +1189,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_item_leaving_a_scoped_mirror_has_no_deletion_or_restore_evidence() {
+        let mut store = Store::open_in_memory().unwrap();
+        synced(&mut store);
+        store
+            .write(|ops| {
+                ops.dirty_clear(i64::MAX)?;
+                assert_eq!(ops.forget_remote_subtree("f")?, 1);
+                assert_eq!(ops.remote(&RemoteId("f".into()))?, Seen::Missing);
+                assert_eq!(ops.synced_stats()?.remote_tombstones, 0);
+                assert!(ops.deleted_from(&RemoteId("f".into()))?.is_none());
+                assert!(ops.dirty_scope()?.folders.contains(&ROOT));
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn a_delete_record_after_an_item_left_the_tree_replans_its_parent() {
         let mut s = Store::open_in_memory().unwrap();
         synced(&mut s);
