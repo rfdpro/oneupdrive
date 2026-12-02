@@ -29,6 +29,9 @@ pub(super) struct Args {
     /// Test a competing edit just before the final fragment of a replacement upload
     #[arg(long, requires = "run")]
     replacement_race: bool,
+    /// Qualify change tracking on the drive and on a synthetic folder
+    #[arg(long, requires = "run", conflicts_with = "replacement_race")]
+    delta_contract: bool,
 }
 
 pub(super) async fn run(graph: Graph, args: &Args) -> Result<()> {
@@ -42,7 +45,13 @@ pub(super) async fn run(graph: Graph, args: &Args) -> Result<()> {
             _ => &root,
         };
         if args.run {
-            let scenario = if args.replacement_race { Scenario::ReplacementRace } else { Scenario::Standard };
+            let scenario = if args.replacement_race {
+                Scenario::ReplacementRace
+            } else if args.delta_contract {
+                Scenario::DeltaContract(drive.clone())
+            } else {
+                Scenario::Standard
+            };
             // A dedicated user's own drive can have default folders. Scope
             // that case to a generated, create-only child of its verified root.
             if args.folder_id.is_none() {

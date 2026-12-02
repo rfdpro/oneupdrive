@@ -19,11 +19,13 @@ use oneup_sync::{RemoteId, RemotePre};
 
 use crate::test_account;
 
+mod delta;
 mod replacement;
 
 pub(crate) enum Scenario {
     Standard,
     ReplacementRace,
+    DeltaContract(String),
 }
 
 /// Runs the check. `dir` must be a test-account data folder whose sign-in
@@ -49,6 +51,7 @@ pub(crate) async fn run_in(graph: Arc<Graph>, parent: &str, scenario: Scenario) 
     let result = match scenario {
         Scenario::Standard => steps(&graph, &cloud, &top).await,
         Scenario::ReplacementRace => replacement::run(&graph, &cloud, &top).await,
+        Scenario::DeltaContract(drive) => delta::run(&graph, &cloud, &top, &drive).await,
     };
 
     // Clean up whatever the steps left. The check folder is ours and was

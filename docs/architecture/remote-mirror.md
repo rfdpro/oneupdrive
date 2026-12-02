@@ -98,6 +98,8 @@ When Windows requests file content, the provider matches the placeholder to the 
 
 `oneup_remote::organization` validates each page before ingesting live items. Ambiguous removals and incomplete entries block the page. A row that names another drive or contains a shortcut target also blocks the page. The inventory supports metadata qualification. Sync planning and effects use the product's Personal mirror. [Data safety](data-safety.md)
 
+The organizational inventory takes its changes from the drive-root feed. A folder-scoped feed can report a move outside the selected folder with a `deleted` facet even though the item is still live elsewhere on the drive. The lab verifier checks that result against the drive-root feed, which reports the same item ID with its new parent. A folder-scoped tombstone provides evidence about membership in that folder. [Microsoft Graph change tracking](https://learn.microsoft.com/en-us/graph/api/driveitem-delta?view=graph-rest-1.0)
+
 ## Testing
 `crates/oneup-remote/tests/mirror.rs` runs the real engine against an in-memory fake OneDrive. The fake reproduces Graph's measured behaviour: paging, re-emitted folders, current-state deltas, moved folders without contents, top-only deletes. It can also scramble delivery order and fail mid-run.
 

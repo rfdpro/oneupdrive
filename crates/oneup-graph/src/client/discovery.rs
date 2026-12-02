@@ -99,13 +99,39 @@ impl Graph {
     pub async fn drive_root_delta_page(&self, drive_id: &str, next: Option<&str>) -> Result<Page> {
         let drive = self.discovery_drive_url(drive_id)?;
         let first = format!("{drive}/root/delta?$top={PAGE_SIZE}&$select={ITEM_SELECT},remoteItem");
-        let page: InventoryPage = self.discovery_get(&first, next, "drive inventory").await.map_err(inventory_error)?;
-        let first = discovery_url(&first)?;
+        self.drive_delta_at(&first, drive_id, next).await
+    }
+
+    /// Qualifies a folder bookmark and continuation without adopting this route in the sync engine.
+    #[doc(hidden)]
+    pub async fn probe_folder_delta(&self, drive_id: &str, folder: &str, next: Option<&str>) -> Result<Page> {
+        let drive = self.discovery_drive_url(drive_id)?;
+        let folder = discovery_id(folder)?;
+        let first = format!("{drive}/items/{folder}/delta?token=latest");
+        self.drive_delta_at(&first, drive_id, next).await
+    }
+
+    async fn drive_delta_at(&self, first: &str, drive_id: &str, next: Option<&str>) -> Result<Page> {
+        let page: InventoryPage = self.discovery_get(first, next, "drive inventory").await.map_err(inventory_error)?;
+        let first = discovery_url(first)?;
         for link in page.next_link.iter().chain(&page.delta_link) {
             discovery_continuation(&first, link)?;
         }
         let value = page.value.into_iter().map(|entry| entry.bind(drive_id)).collect::<Result<_>>()?;
         Ok(Page { value, next_link: page.next_link, delta_link: page.delta_link })
+    }
+
+    /// A checked bookmark for future changes to this explicit drive, without listing its contents.
+    pub async fn drive_root_delta_cursor(&self, drive_id: &str) -> Result<String> {
+        let drive = self.discovery_drive_url(drive_id)?;
+        let first = format!("{drive}/root/delta?token=latest");
+        let page: InventoryPage = self.discovery_get(&first, None, "organizational change position").await?;
+        if !page.value.is_empty() || page.next_link.is_some() {
+            return Err(Error::Invalid("Graph returned entries instead of a current change position"));
+        }
+        let link = page.delta_link.ok_or(Error::Invalid("Graph returned no current change position"))?;
+        discovery_continuation(&discovery_url(&first)?, &link)?;
+        Ok(link)
     }
 
     /// Look up a SharePoint site using its Graph site ID.
@@ -217,7 +243,7 @@ fn same_collection(first: &Url, next: &Url) -> bool {
         (Some(action), Some(continued)) => {
             action == continued
                 // driveItem delta can put its token in the function path.
-                || (action == b"delta" && first.clone().next_back() == Some("root") && delta_token_action(&continued))
+                || (action == b"delta" && delta_token_action(&continued))
         }
         _ => false,
     };
@@ -587,6 +613,53 @@ mod tests {
         assert_eq!(next.value[0].id, "b!b");
         assert_eq!(next.value[0].kind(), DriveKind::DocumentLibrary);
         assert!(next.next_link.is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn current_drive_bookmark_must_be_empty_and_bound_to_the_requested_drive() {
+        let path = "/drives/d/root/delta?token=latest";
+        let (graph, server) = fixture(|base| {
+            let own = format!("{base}/drives/d/root/delta?token=current");
+            let other = format!("{base}/drives/other/root/delta?token=current");
+            vec![
+                Reply::json(path, json!({"value": [], "@odata.deltaLink": own})),
+                Reply::json(path, json!({"value": [], "@odata.deltaLink": other})),
+                Reply::json(path, json!({"value": [], "@odata.nextLink": own, "@odata.deltaLink": own})),
+                Reply::json(path, json!({"value": [{"id":"entry"}], "@odata.deltaLink": own})),
+            ]
+        })
+        .await;
+        assert!(graph.drive_root_delta_cursor("d").await.unwrap().ends_with("/drives/d/root/delta?token=current"));
+        for _ in 0..3 {
+            assert!(matches!(graph.drive_root_delta_cursor("d").await, Err(Error::Invalid(_))));
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn folder_delta_bookmark_cannot_change_folders_or_resume_at_the_drive_root() {
+        let path = "/drives/d/items/folder/delta?token=latest";
+        let (graph, server) = fixture(|base| {
+            vec![
+                Reply::json(
+                    path,
+                    json!({"value": [], "@odata.deltaLink": format!(
+                        "{base}/drives/d/items/folder/delta(token='current')"
+                    )}),
+                ),
+                Reply::json(
+                    path,
+                    json!({"value": [], "@odata.deltaLink": format!(
+                        "{base}/drives/d/root/delta?token=current"
+                    )}),
+                ),
+            ]
+        })
+        .await;
+        let bookmark = graph.probe_folder_delta("d", "folder", None).await.unwrap().delta_link.unwrap();
+        assert!(matches!(graph.probe_folder_delta("d", "other", Some(&bookmark)).await, Err(Error::Invalid(_))));
+        assert!(matches!(graph.probe_folder_delta("d", "folder", None).await, Err(Error::Invalid(_))));
         server.await.unwrap();
     }
 
