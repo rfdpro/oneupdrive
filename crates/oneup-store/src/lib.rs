@@ -953,6 +953,15 @@ const DURABLE_COMMITS: &str = "store.durable_commits";
 
 pub(crate) const ITEM_COLS: &str = "id, parent_id, name, kind, size, etag, qxh, mtime";
 
+const INCLUDED_FILE_OR_FOLDER_CHILDREN: &str = "FROM remote_item INDEXED BY remote_item_parent
+    WHERE parent_id = ?1 AND kind IN (0, 1) AND is_excluded = 0";
+
+fn remote_children_page_sql(after: bool) -> String {
+    // The parent index on this WITHOUT ROWID table ends with the primary key, id.
+    let range = if after { " AND id > ?3" } else { "" };
+    format!("SELECT {ITEM_COLS} {INCLUDED_FILE_OR_FOLDER_CHILDREN}{range} ORDER BY id LIMIT ?2")
+}
+
 /// Cloud files at least this large are worth copying in OneDrive instead of
 /// uploading when a new local file has the same content (server-side
 /// copy). Smaller ones upload in about the time a copy takes.
@@ -1330,6 +1339,27 @@ impl Ops<'_> {
             Ok((fix_kind(row)?, x))
         })
         .collect()
+    }
+
+    /// Count direct children eligible for [`Ops::remote_children_page`].
+    pub fn remote_child_count(&self, parent_id: &str) -> Result<u64> {
+        let count: i64 = self
+            .c
+            .prepare_cached(&format!("SELECT count(*) {INCLUDED_FILE_OR_FOLDER_CHILDREN}"))?
+            .query_row([parent_id], |row| row.get(0))?;
+        u64::try_from(count).map_err(|_| Error::Corrupt("negative remote child count".into()))
+    }
+
+    /// Up to `limit` included files and folders, ordered by remote ID.
+    /// With `after`, resume strictly after that ID.
+    pub fn remote_children_page(&self, parent_id: &str, after: Option<&str>, limit: usize) -> Result<Vec<RemoteRow>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut st = self.c.prepare_cached(&remote_children_page_sql(after.is_some()))?;
+        let rows = match after {
+            Some(id) => st.query_map(params![parent_id, limit, id], RemoteRow::from_row)?,
+            None => st.query_map(params![parent_id, limit], RemoteRow::from_row)?,
+        };
+        rows.map(|r| fix_kind(r?)).collect()
     }
 
     /// [`Ops::local_children_first`] for a cloud folder (with whether each
@@ -2128,6 +2158,22 @@ mod tests {
             assert!(!plan.iter().any(|step| step.starts_with("SCAN")), "{sql}\n{plan:#?}");
             // SQLite may use the parent prefix of the ASCII-name index too.
             assert!(plan.iter().any(|step| step.contains("(parent_id=?)")), "{sql}\n{plan:#?}");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn remote_children_page_seeks_in_parent_index_order() {
+        let s = Store::open_in_memory().unwrap();
+        for (after, args, seek) in [
+            (false, params!["parent", 20], "parent_id=?"),
+            (true, params!["parent", 20, "child"], "parent_id=? AND id>?"),
+        ] {
+            let sql = remote_children_page_sql(after);
+            let mut plan = s.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let steps: Vec<String> = plan.query_map(args, |r| r.get(3)).unwrap().map(|step| step.unwrap()).collect();
+            assert!(steps.iter().any(|step| step.contains("remote_item_parent") && step.contains(seek)), "{steps:?}");
+            assert!(!steps.iter().any(|step| step.contains("SCAN") || step.contains("TEMP B-TREE")), "{steps:?}");
         }
     }
 

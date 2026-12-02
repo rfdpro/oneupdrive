@@ -2,17 +2,14 @@
 
 use std::io::Write;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use oneup_app::org_profile::OrgProfileStore;
+pub(super) use oneup_app::org_read::{open_bookmark, seal_bookmark};
 use oneup_graph::Graph;
 use oneup_remote::organization::{apply_checkpointed_page, read_checkpoint};
 use oneup_rules::ExcludeSet;
 use oneup_store::Store;
 use serde_json::json;
-use zeroize::Zeroizing;
-
-const MAX_BOOKMARK_BYTES: usize = 64 * 1024;
-const MAX_SEALED_BYTES: usize = MAX_BOOKMARK_BYTES + 4096;
 
 pub(super) async fn run(
     graph: &Graph,
@@ -71,43 +68,6 @@ async fn advance(
         link = page.next_link;
     }
     Ok(())
-}
-
-pub(super) fn seal_bookmark(binding: &str, link: &str) -> Result<String> {
-    let size = binding.len().saturating_add(link.len()).saturating_add(1);
-    if binding.contains('\n') || link.is_empty() || size > MAX_BOOKMARK_BYTES {
-        bail!("invalid inventory bookmark");
-    }
-    let mut plain = Zeroizing::new(Vec::with_capacity(size));
-    plain.extend_from_slice(binding.as_bytes());
-    plain.push(b'\n');
-    plain.extend_from_slice(link.as_bytes());
-    let sealed = oneup_sys::dpapi::protect(&plain).context("encrypting the inventory bookmark")?;
-    if sealed.len() > MAX_SEALED_BYTES {
-        bail!("the encrypted inventory bookmark exceeds the size limit");
-    }
-    Ok(serde_json::to_string(&sealed)?)
-}
-
-pub(super) fn open_bookmark(binding: &str, sealed: &str) -> Result<String> {
-    let invalid = || anyhow::anyhow!("invalid stored inventory bookmark");
-    if sealed.len() > MAX_SEALED_BYTES * 4 + 2 {
-        return Err(invalid());
-    }
-    let sealed: Vec<u8> = serde_json::from_str(sealed).map_err(|_| invalid())?;
-    if sealed.len() > MAX_SEALED_BYTES {
-        return Err(invalid());
-    }
-    let plain = oneup_sys::dpapi::unprotect(&sealed).map_err(|_| invalid())?;
-    if plain.len() > MAX_BOOKMARK_BYTES {
-        return Err(invalid());
-    }
-    let link = plain.strip_prefix(binding.as_bytes()).and_then(|rest| rest.strip_prefix(b"\n")).ok_or_else(invalid)?;
-    let link = std::str::from_utf8(link).map_err(|_| invalid())?;
-    if link.is_empty() {
-        return Err(invalid());
-    }
-    Ok(link.to_owned())
 }
 
 #[cfg(test)]

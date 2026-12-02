@@ -1,8 +1,10 @@
 //! Windows-user credentials and inventory for a named organizational qualification profile.
 
 mod inventory;
+mod view;
 
 pub use inventory::OrgInventoryStore;
+pub use view::OrgViewRoot;
 
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read as _};

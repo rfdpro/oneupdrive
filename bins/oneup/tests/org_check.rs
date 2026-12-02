@@ -43,3 +43,19 @@ fn file_verification_requires_a_profile_before_authentication() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("verify-file requires --profile and --user"));
 }
+
+#[test]
+fn office_launch_requires_the_expected_user_and_refuses_to_forget_sign_in() {
+    let forget = ["--user", "aabbccdd-1234-5678-9abc-123456789abc", "--profile", "test-work", "--forget"];
+    for options in [&[][..], &forget] {
+        let output = Command::new(env!("CARGO_BIN_EXE_oneup"))
+            .env_remove("ONEUP_CLIENT_ID")
+            .args(["org-check", "--tenant", "11112222-3333-4444-aaaa-abcdef123456"])
+            .args(options)
+            .args(["office", "test-drive", "test-item", "--open-in", "desktop"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Opening an Office file requires --user"));
+    }
+}

@@ -2,7 +2,7 @@
 //!
 //! A durable inventory store is bound to one account and drive. The caller
 //! validates the drive and seals each continuation for that binding before
-//! applying its page. The inventory is for qualification only.
+//! applying its page. Completed inventories also support read-only Explorer views.
 
 use std::collections::HashSet;
 
@@ -39,10 +39,12 @@ pub enum Blocked {
     BindingMismatch,
     #[error("The organizational inventory state is missing or invalid")]
     InventoryState,
-    #[error("Finish the organizational inventory before inspecting a file")]
+    #[error("Finish the organizational inventory before inspecting its contents")]
     InventoryIncomplete,
-    #[error("The selected folder was not found in the organizational inventory")]
+    #[error("A requested folder was not found in the organizational inventory")]
     InventoryFolderMissing,
+    #[error("The requested folder is outside the selected folder")]
+    InventoryFolderOutsideScope,
     #[error("The selected file was not found in the organizational inventory")]
     InventoryFileMissing,
     #[error("The selected file is outside the selected folder")]
@@ -257,6 +259,64 @@ pub fn read_checkpoint(store: &mut Store, binding: &str, root_id: &str) -> Resul
     store.snapshot(|ops| Ok(get_checkpoint(ops, binding, root_id).map(|value| value.map(|value| value.sealed))))?
 }
 
+/// The direct children available for paging in a completed inventory.
+pub struct InventoryFolder {
+    /// Authenticate this checkpoint against the binding before using the folder metadata.
+    pub sealed_checkpoint: String,
+    pub child_count: u64,
+}
+
+impl std::fmt::Debug for InventoryFolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InventoryFolder").field("child_count", &self.child_count).finish_non_exhaustive()
+    }
+}
+
+/// Inspect the selected folder itself or a folder beneath it. The checkpoint,
+/// ancestry and direct child count share a database snapshot.
+pub fn inspect_folder(
+    store: &mut Store,
+    binding: &str,
+    root_id: &str,
+    scope_id: &str,
+    folder_id: &str,
+) -> Result<InventoryFolder, Error> {
+    validate_binding(binding, root_id)?;
+    store.snapshot(|ops| Ok(inspect_folder_in_snapshot(ops, binding, root_id, scope_id, folder_id)))?
+}
+
+fn inspect_folder_in_snapshot(
+    ops: &Ops<'_>,
+    binding: &str,
+    root_id: &str,
+    scope_id: &str,
+    folder_id: &str,
+) -> Result<InventoryFolder, Error> {
+    let checkpoint = complete_checkpoint(ops, binding, root_id)?;
+    require_inventory_folder(ops, root_id, scope_id)?;
+    if folder_id != scope_id {
+        require_inventory_folder(ops, root_id, folder_id)?;
+    }
+    if !folder_under_scope(ops, root_id, scope_id, folder_id)? {
+        return Err(Blocked::InventoryFolderOutsideScope.into());
+    }
+    let child_count = ops.remote_child_count(folder_id)?;
+    Ok(InventoryFolder { sealed_checkpoint: checkpoint.sealed, child_count })
+}
+
+/// Page the direct, included file and folder rows in remote ID order.
+/// Keep the inventory stable under the profile lock from inspection through
+/// the final page. Authenticate the checkpoint and validate each row's name
+/// and metadata before projecting it.
+pub fn folder_children(
+    store: &Store,
+    folder_id: &str,
+    after: Option<&str>,
+    limit: usize,
+) -> Result<Vec<RemoteRow>, Error> {
+    Ok(store.read(|ops| ops.remote_children_page(folder_id, after, limit))?)
+}
+
 /// The stored version and location of one file in a completed inventory.
 pub struct InventoryFile {
     pub size: u64,
@@ -293,34 +353,45 @@ fn inspect_file_in_snapshot(
     folder_id: &str,
     item_id: &str,
 ) -> Result<InventoryFile, Error> {
-    let checkpoint = get_checkpoint(ops, binding, root_id)?
-        .filter(|checkpoint| checkpoint.complete)
-        .ok_or(Blocked::InventoryIncomplete)?;
-    if folder_id != root_id
-        && (folder_id.is_empty() || !ops.get_item(folder_id)?.is_some_and(|row| row.kind == Kind::Folder))
-    {
-        return Err(Blocked::InventoryFolderMissing.into());
-    }
+    let checkpoint = complete_checkpoint(ops, binding, root_id)?;
+    require_inventory_folder(ops, root_id, folder_id)?;
     let row = ops
         .get_item(item_id)?
         .filter(|row| !row.id.is_empty() && row.kind == Kind::File)
         .ok_or(Blocked::InventoryFileMissing)?;
     let parent_id = row.parent_id.filter(|id| !id.is_empty()).ok_or(Blocked::UnresolvedParents)?;
-    verify_file_ancestry(ops, root_id, folder_id, &parent_id)?;
+    if !folder_under_scope(ops, root_id, folder_id, &parent_id)? {
+        return Err(Blocked::InventoryFileOutsideFolder.into());
+    }
     let size = u64::try_from(row.size).map_err(|_| Blocked::InventoryFileVersion)?;
     let etag = row.etag.filter(|tag| !tag.is_empty()).ok_or(Blocked::InventoryFileVersion)?;
     let quickxor = row.qxh.ok_or(Blocked::InventoryFileVersion)?;
     Ok(InventoryFile { size, etag, quickxor, parent_id, sealed_checkpoint: checkpoint.sealed })
 }
 
-fn verify_file_ancestry(ops: &Ops<'_>, root_id: &str, folder_id: &str, parent_id: &str) -> Result<(), Error> {
-    let mut current = parent_id.to_owned();
+fn complete_checkpoint(ops: &Ops<'_>, binding: &str, root_id: &str) -> Result<InventoryCheckpoint, Error> {
+    Ok(get_checkpoint(ops, binding, root_id)?
+        .filter(|checkpoint| checkpoint.complete)
+        .ok_or(Blocked::InventoryIncomplete)?)
+}
+
+fn require_inventory_folder(ops: &Ops<'_>, root_id: &str, folder_id: &str) -> Result<(), Error> {
+    if folder_id != root_id
+        && (folder_id.is_empty() || !ops.get_item(folder_id)?.is_some_and(|row| row.kind == Kind::Folder))
+    {
+        return Err(Blocked::InventoryFolderMissing.into());
+    }
+    Ok(())
+}
+
+fn folder_under_scope(ops: &Ops<'_>, root_id: &str, scope_id: &str, folder_id: &str) -> Result<bool, Error> {
+    let mut current = folder_id.to_owned();
     let mut anchor = current.clone();
     let mut distance = 0usize;
     let mut window = 1usize;
-    let mut inside = folder_id == root_id;
+    let mut inside = scope_id == root_id;
     while current != root_id {
-        inside |= current == folder_id;
+        inside |= current == scope_id;
         if ops.item_state(&current)? != ItemState::Included {
             return Err(Blocked::UnresolvedParents.into());
         }
@@ -343,10 +414,7 @@ fn verify_file_ancestry(ops: &Ops<'_>, root_id: &str, folder_id: &str, parent_id
             distance = 0;
         }
     }
-    if !inside {
-        return Err(Blocked::InventoryFileOutsideFolder.into());
-    }
-    Ok(())
+    Ok(inside)
 }
 
 /// Apply a guarded page and replace its checkpoint in one durable transaction.

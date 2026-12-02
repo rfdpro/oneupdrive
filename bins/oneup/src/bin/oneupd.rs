@@ -192,15 +192,17 @@ impl Stop {
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
     oneup_app::setup::tls();
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "org-view") {
+        let args = oneup_app::org_view::Args::parse_from(std::env::args_os().skip(1));
+        init_tracing("info");
+        return oneup_app::org_view::run(args, org_view_stop()).await;
+    }
     let args = Args::parse();
     let level = match args.verbose {
         0 => "info",
         _ => "debug",
     };
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| level.into()))
-        .with_writer(std::io::stderr)
-        .init();
+    init_tracing(level);
     let dir = args.data_dir.clone();
     let result = run(args).await;
     // Why it stopped, for the tray and the settings window (not when
@@ -214,6 +216,35 @@ async fn main() -> Result<()> {
         }
     }
     result
+}
+
+fn init_tracing(level: &str) {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| level.into()))
+        .with_writer(std::io::stderr)
+        .init();
+}
+
+async fn session_ending() -> std::io::Result<&'static str> {
+    use tokio::signal::windows as sig;
+
+    let (mut brk, mut close, mut logoff, mut shutdown) =
+        (sig::ctrl_break()?, sig::ctrl_close()?, sig::ctrl_logoff()?, sig::ctrl_shutdown()?);
+    Ok(tokio::select! {
+        _ = brk.recv() => "Ctrl+Break",
+        _ = close.recv() => "its console was closed",
+        _ = logoff.recv() => "the user is signing out",
+        _ = shutdown.recv() => "Windows is shutting down",
+    })
+}
+
+async fn org_view_stop() -> std::io::Result<()> {
+    let why = tokio::select! {
+        result = tokio::signal::ctrl_c() => { result?; "Ctrl+C" }
+        result = session_ending() => result?,
+    };
+    tracing::info!("Stopping the organizational Explorer view: {why}");
+    Ok(())
 }
 
 /// Set once this agent holds its data folder's lock.
@@ -328,19 +359,10 @@ async fn run(args: Args) -> Result<()> {
     // time for one. Without this, Windows ended it without a word, and a
     // vanished agent left nothing to go on.
     {
-        use tokio::signal::windows as sig;
         let stop = Arc::clone(&stop);
         tokio::spawn(async move {
-            let (Ok(mut brk), Ok(mut close), Ok(mut logoff), Ok(mut shutdown)) =
-                (sig::ctrl_break(), sig::ctrl_close(), sig::ctrl_logoff(), sig::ctrl_shutdown())
-            else {
+            let Ok(why) = session_ending().await else {
                 return;
-            };
-            let why = tokio::select! {
-                _ = brk.recv() => "Ctrl+Break",
-                _ = close.recv() => "its console was closed",
-                _ = logoff.recv() => "the user is signing out",
-                _ = shutdown.recv() => "Windows is shutting down",
             };
             tracing::warn!("Windows asked oneupd to stop: {why}");
             println!("oneupd: stopping: {why}");

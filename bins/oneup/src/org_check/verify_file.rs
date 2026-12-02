@@ -1,17 +1,15 @@
 //! Verify a selected organizational file without releasing any bytes to a caller.
 
-use std::collections::HashSet;
 use std::io::Write;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, bail};
 use oneup_app::org_profile::OrgProfileStore;
-use oneup_graph::{Error, Graph};
-use oneup_hash::QuickXorHash;
-use oneup_remote::organization::{InventoryFile, inspect_file};
+use oneup_app::org_read::Scope;
+use oneup_graph::Graph;
+use oneup_remote::organization::inspect_file;
 use serde_json::json;
 
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_FOLDER_DEPTH: usize = 256;
 
 pub(super) async fn run(
     graph: &Graph,
@@ -32,62 +30,10 @@ pub(super) async fn run(
         bail!("Choose a test file no larger than 64 MiB.");
     }
 
-    verify_current(graph, drive_id, &root_id, folder_id, item_id, &file).await?;
-    let mut hash = QuickXorHash::new();
-    let bytes = graph.organizational_content(drive_id, item_id, file.size, &mut hash).await.map_err(content_error)?;
-    if bytes != file.size || hash.len() != file.size || hash.finalize() != file.quickxor {
-        bail!("The download did not match the saved file version.");
-    }
-    verify_current(graph, drive_id, &root_id, folder_id, item_id, &file).await?;
+    let scope = Scope { graph, drive: drive_id, root: &root_id, folder: folder_id };
+    let bytes = scope.download(item_id, &file, &mut std::io::sink()).await?;
     writeln!(output, "{}", json!({"verified": true, "bytes": bytes}))?;
     Ok(())
-}
-
-async fn verify_current(
-    graph: &Graph,
-    drive_id: &str,
-    root_id: &str,
-    folder_id: &str,
-    item_id: &str,
-    expected: &InventoryFile,
-) -> Result<()> {
-    let item = graph.organizational_file(drive_id, item_id).await.map_err(super::safe_error)?;
-    if item.parent_id() != Some(&expected.parent_id)
-        || item.e_tag.as_deref() != Some(&expected.etag)
-        || item.size.and_then(|size| u64::try_from(size).ok()) != Some(expected.size)
-        || item.quick_xor_hash() != Some(expected.quickxor)
-    {
-        bail!("The file changed. Refresh the inventory and try again.");
-    }
-
-    // Moving an ancestor can change scope without changing the file's own eTag or parent ID.
-    let mut parent = expected.parent_id.clone();
-    let mut in_scope = false;
-    let mut visited = HashSet::new();
-    for _ in 0..MAX_FOLDER_DEPTH {
-        in_scope |= parent == folder_id;
-        if parent == root_id && in_scope {
-            return Ok(());
-        }
-        if parent == root_id || !visited.insert(parent.clone()) {
-            break;
-        }
-        let folder = graph.organizational_folder(drive_id, &parent).await.map_err(super::safe_error)?;
-        parent = folder
-            .parent_id()
-            .filter(|id| !id.is_empty())
-            .context("Graph did not identify the containing folder.")?
-            .to_owned();
-    }
-    bail!("The file is outside the selected folder or its location could not be verified.");
-}
-
-fn content_error(error: Error) -> anyhow::Error {
-    match error {
-        Error::ResponseTooLarge => anyhow!("The file download exceeded the saved size."),
-        Error::Status { status: 403, .. } => anyhow!("Access to the organizational file was denied."),
-        other => super::safe_error(other),
-    }
 }
 
 #[cfg(test)]
@@ -148,7 +94,7 @@ mod tests {
         let metadata = |route, value: Value| (route, "200 OK", String::new(), value.to_string());
         let mut replies = vec![
             metadata("/drives/d?", json!({"id": "d", "driveType": drive_type})),
-            metadata("/drives/d/root?", root),
+            metadata("/drives/d/root?", root.clone()),
         ];
         let mut current = file.clone();
         if case == Case::ChangedVersion {
@@ -162,6 +108,7 @@ mod tests {
             } else {
                 replies.push(metadata("/drives/d/items/nested?", folder("nested", "selected")));
                 replies.push(metadata("/drives/d/items/selected?", folder("selected", "r")));
+                replies.push(metadata("/drives/d/root?", root.clone()));
                 if case == Case::Denied {
                     replies.push((
                         "/drives/d/items/f/content",
@@ -189,6 +136,7 @@ mod tests {
             } else {
                 replies.push(metadata("/drives/d/items/nested?", folder("nested", "selected")));
                 replies.push(metadata("/drives/d/items/selected?", folder("selected", "r")));
+                replies.push(metadata("/drives/d/root?", root.clone()));
             }
         }
         let server = tokio::spawn(async move {
