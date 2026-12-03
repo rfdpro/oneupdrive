@@ -177,7 +177,7 @@ pub async fn run(client_id: Option<&str>, args: &Args) -> Result<()> {
         None => Auth::new_with_authority(client_id, &scope, store, AuthAuthority::Tenant(args.tenant.clone())),
     }?;
     if args.profile.is_none() || args.sign_in {
-        sign_in(&auth).await?;
+        oneup_app::organization::sign_in(&auth).await?;
     }
     let graph = Graph::new(http, Arc::new(auth), Aimd::new(1, 1));
     if let Check::Writes(check) = &args.check {
@@ -202,21 +202,6 @@ fn profile_name(value: &str) -> Result<String, &'static str> {
         return Err("use 1 to 40 letters, digits, or hyphens for the lab profile name");
     }
     Ok(value.to_ascii_lowercase())
-}
-
-async fn sign_in(auth: &Auth) -> Result<()> {
-    eprintln!("In the browser, sign in with the dedicated work or school test account.");
-    let (failed_to_open, failed) = tokio::sync::oneshot::channel();
-    let launch = |url: &str| {
-        if let Err(e) = std::process::Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", url]).spawn() {
-            let _ = failed_to_open.send(e);
-        }
-    };
-    tokio::select! {
-        signed_in = auth.sign_in_with_browser(true, launch) => signed_in.map_err(safe_error)?,
-        Ok(e) = failed => return Err(e).context("opening the browser"),
-    }
-    Ok(())
 }
 
 async fn check(graph: &Graph, check: &Check, pages: u8, output: &mut impl std::io::Write) -> Result<()> {

@@ -3151,7 +3151,12 @@
                         <div class="num">1</div>
                         <div class="body">
                             <b>Sign in</b><span class="muted" id="account-state"></span>
-                            <div class="field"><button class="btn primary" id="sign-in">Sign in…</button><button class="btn" id="sign-out" hidden>Use another account</button></div>
+                            <div class="field" id="setup-work-choice" hidden><label><input type="checkbox" id="setup-work"> Work or school account</label></div>
+                            <div class="field" id="setup-work-identity" hidden>
+                                <input type="text" id="setup-tenant" placeholder="Tenant ID" aria-label="Tenant ID" spellcheck="false">
+                                <input type="text" id="setup-user" placeholder="User object ID" aria-label="User object ID" spellcheck="false">
+                            </div>
+                            <div class="field"><button class="btn primary" id="sign-in">Sign in…</button><button class="btn" id="sign-out" hidden>Sign out</button></div>
                             <p class="note" id="account-warn" style="color:var(--wait)" hidden></p>
                         </div>
                     </div>
@@ -3169,8 +3174,17 @@
                             <div id="mode-new">
                                 <span class="muted">A folder on this PC and the OneDrive folder it mirrors.</span>
                                 <div class="field"><input type="text" id="setup-local" placeholder="Folder on this PC" aria-label="Folder on this PC" spellcheck="false"><button class="btn" id="browse">Browse…</button></div>
-                                <div class="field"><input type="text" id="setup-remote" placeholder="OneDrive folder, or / for all of it" aria-label="OneDrive folder" spellcheck="false"></div>
-                                <p class="note">Tip: a new folder with <b>/</b> syncs all of OneDrive. Files already in both places are matched, not copied. Folders another app syncs can't be used.</p>
+                                <div id="setup-personal-target">
+                                    <div class="field"><input type="text" id="setup-remote" placeholder="OneDrive folder, or / for all of it" aria-label="OneDrive folder" spellcheck="false"></div>
+                                    <p class="note">Tip: a new folder with <b>/</b> syncs all of OneDrive. Files already in both places are matched, not copied. Folders another app syncs can't be used.</p>
+                                </div>
+                                <div id="setup-work-target" hidden>
+                                    <div class="field">
+                                        <input type="text" id="setup-drive" placeholder="Drive or library ID" aria-label="Drive or library ID" spellcheck="false">
+                                        <input type="text" id="setup-folder-id" placeholder="Folder ID (optional)" aria-label="Folder ID (optional)" spellcheck="false">
+                                    </div>
+                                    <p class="note">Use <code>oneup organization</code> to list IDs for this account. Leave the folder ID blank to sync the whole drive or library. Preview records the selection.</p>
+                                </div>
                             </div>
                         </div>
                     </div>
@@ -10226,6 +10240,10 @@
                 }) : tr("Signed in."));
             $("#sign-in").hidden = s.signed_in;
             $("#sign-out").hidden = !s.signed_in;
+            $("#setup-work-choice").hidden = !s.can_add_work;
+            $("#setup-work-identity").hidden = !s.can_add_work || !$("#setup-work").checked;
+            $("#setup-personal-target").hidden = s.work_account;
+            $("#setup-work-target").hidden = !s.work_account;
             // Moving over needs the account the OneDrive app syncs.
             const other = need && s.app_folder && s.same_account_as_app === false;
             $("#account-warn").hidden = !other;
@@ -10236,6 +10254,8 @@
             if (need && s.app_folder) {
                 if (!MV.app) MV.mode = "move";
                 MV.app = s.app_folder;
+            } else if (s.work_account) {
+                MV.app = null;
             }
             $("#setup-mode").hidden = !(need && MV.app);
             moveRender();
@@ -10541,7 +10561,9 @@
             autostart: $("#setup-autostart").checked
         } : {
             local: $("#setup-local").value.trim(),
-            remote: $("#setup-remote").value.trim(),
+            remote: snap?.work_account ? undefined : $("#setup-remote").value.trim(),
+            drive_id: snap?.work_account ? $("#setup-drive").value.trim() : undefined,
+            folder_id: snap?.work_account ? $("#setup-folder-id").value.trim() : undefined,
             preset: $("#setup-preset").value,
             on_demand: $("#setup-ondemand").checked,
             autostart: $("#setup-autostart").checked
@@ -10554,7 +10576,7 @@
             $("#preview-prev").disabled = $("#preview-next").disabled = true;
             $("#preview-page").textContent = "";
         }
-        ["#setup-local", "#setup-remote"].forEach(id => $(id).addEventListener("input", stale));
+        ["#setup-local", "#setup-remote", "#setup-drive", "#setup-folder-id"].forEach(id => $(id).addEventListener("input", stale));
         $("#setup-preset").onchange = stale;
         $("#setup-ondemand").onchange = stale;
         $("#setup-local").addEventListener("change", () => {
@@ -10570,12 +10592,20 @@
             }
         };
         let signingIn = false;
+        $("#setup-work").onchange = () => {
+            $("#setup-work-identity").hidden = !$("#setup-work").checked;
+        };
         $("#sign-in").onclick = async() => {
             signingIn = true;
             $("#sign-in").disabled = true;
             $("#account-state").textContent = " " + (snap && snap.test_account ? tr("Finish signing in in your browser with the test account.") : tr("Finish signing in in your browser."));
             try {
-                await call("sign_in");
+                const work = !!snap?.can_add_work && $("#setup-work").checked;
+                await call("sign_in", work ? {
+                    work,
+                    tenant: $("#setup-tenant").value.trim(),
+                    user: $("#setup-user").value.trim()
+                } : {});
                 toast(tr("Signed in"));
             } catch (e) {
                 $("#account-state").textContent = " " + tr("That didn't finish: {why}", {

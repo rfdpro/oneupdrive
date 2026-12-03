@@ -53,6 +53,7 @@ pub struct Graph {
     drive: String,
     scope: Option<String>,
     pilot_drive: Option<String>,
+    organizational_drive_root: bool,
     /// Where Graph is: [`GRAPH`], or a loopback server in tests.
     base: String,
     pub stats: NetStats,
@@ -317,6 +318,9 @@ impl Graph {
     /// doesn't wait behind background transfers for a request permit (only
     /// for a pause the service asked for).
     pub async fn download_info_for(&self, id: &str, opened: bool) -> Result<Option<crate::model::DownloadInfo>> {
+        if self.holds_scoped_removals() && self.item(id).await?.is_none() {
+            return Ok(None);
+        }
         // The full item: OneDrive Personal leaves the link out of a
         // `$select`ed answer (measured: every time), which then cost a
         // second request per download.
@@ -459,6 +463,7 @@ impl Graph {
 
     /// Creates folder `name` in `parent`; 409 if the name is taken.
     pub async fn create_folder(&self, parent: &str, name: &str) -> Result<DriveItem> {
+        self.require_organizational_scope(parent).await?;
         let url = format!("{}/items/{}/children", self.drive_url(), encode_id(parent));
         let body = serde_json::json!({ "name": name, "folder": {}, "@microsoft.graph.conflictBehavior": "fail" });
         let req = Req { json: Some(&body), ..Req::new(reqwest::Method::POST, &url) };
@@ -476,6 +481,7 @@ impl Graph {
         content: &[u8],
     ) -> Result<DriveItem> {
         let _busy = self.transferring.begin();
+        self.require_organizational_scope(replace.map_or(parent, |(id, _)| id)).await?;
         let url = match replace {
             Some((id, _)) => format!("{}/items/{}/content", self.drive_url(), encode_id(id)),
             None => format!(
@@ -509,6 +515,7 @@ impl Graph {
         replace: Option<(&str, &str)>,
         modified_ms: Option<i64>,
     ) -> Result<String> {
+        self.require_organizational_scope(replace.map_or(parent, |(id, _)| id)).await?;
         let (url, behavior) = match replace {
             Some((id, _)) => (format!("{}/items/{}/createUploadSession", self.drive_url(), encode_id(id)), "replace"),
             None => (
@@ -555,6 +562,8 @@ impl Graph {
     /// (409 if the name is taken: never replaces). The copy runs on the
     /// server; returns the URL to follow it with [`Graph::copy_status`].
     pub async fn copy_item(&self, source: &str, parent: &str, name: &str) -> Result<String> {
+        self.require_organizational_scope(source).await?;
+        self.require_organizational_scope(parent).await?;
         let url =
             format!("{}/items/{}/copy?@microsoft.graph.conflictBehavior=fail", self.drive_url(), encode_id(source));
         let body = serde_json::json!({ "parentReference": { "id": parent }, "name": name });
@@ -737,6 +746,8 @@ impl Graph {
     /// Moves/renames an item, if its eTag is still `etag` (412 otherwise)
     /// and the name is free in `to` (409 otherwise).
     pub async fn move_item(&self, id: &str, etag: &str, to: &str, name: &str) -> Result<DriveItem> {
+        self.require_organizational_scope(to).await?;
+        self.require_organizational_scope(id).await?;
         let url = format!("{}/items/{}", self.drive_url(), encode_id(id));
         let body = serde_json::json!({ "parentReference": { "id": to }, "name": name });
         let req = Req { json: Some(&body), if_match: Some(etag), ..Req::new(reqwest::Method::PATCH, &url) };
@@ -752,6 +763,9 @@ impl Graph {
     /// has no eTag Graph takes); the caller checks the name is free first
     /// (`data-safety.md` invariant 2).
     pub async fn restore_deleted(&self, id: &str, parent: &str, name: &str) -> Result<DriveItem> {
+        if self.holds_scoped_removals() {
+            return Err(Error::Invalid("Graph recycle-bin restore is available for OneDrive Personal."));
+        }
         let url = format!("{}/items/{}/restore", self.drive_url(), encode_id(id));
         let body = restore_body(parent, name);
         let req = Req { json: Some(&body), ..Req::new(reqwest::Method::POST, &url) };
@@ -761,6 +775,7 @@ impl Graph {
     /// Folder `parent`'s child named `name` (as OneDrive compares names),
     /// if it has one. Read-only.
     pub async fn child_named(&self, parent: &str, name: &str) -> Result<Option<DriveItem>> {
+        self.require_organizational_scope(parent).await?;
         let url = format!("{}/items/{}:/{}:", self.drive_url(), encode_id(parent), encode_drive_path(name));
         match self.get(&url).await {
             Ok(it) => Ok(Some(it)),
@@ -773,6 +788,7 @@ impl Graph {
     /// `etag`. **Graph deletes a folder with everything in it**: callers
     /// must check that a folder is empty first.
     pub async fn delete_item(&self, id: &str, etag: &str) -> Result<()> {
+        self.require_organizational_scope(id).await?;
         let url = format!("{}/items/{}", self.drive_url(), encode_id(id));
         let req = Req { if_match: Some(etag), ..Req::new(reqwest::Method::DELETE, &url) };
         self.send(&req).await.map(|_| ())
@@ -867,6 +883,7 @@ impl Graph {
             drive: "/me/drive".into(),
             scope: None,
             pilot_drive: None,
+            organizational_drive_root: false,
             base: GRAPH.into(),
             fragment_cap: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -899,13 +916,32 @@ impl Graph {
 
     /// Explicit organizational folder for the sync pilot.
     #[must_use]
-    pub fn organizational_pilot(mut self, drive: &str, folder: &str) -> Self {
+    pub fn organizational_pilot(self, drive: &str, folder: &str) -> Self {
+        self.organizational_sync(drive, folder, false)
+    }
+
+    /// Binds a work or school drive and its verified selected folder.
+    #[must_use]
+    pub fn organizational_sync(mut self, drive: &str, folder: &str, drive_root: bool) -> Self {
         self.pilot_drive = Some(drive.to_owned());
+        self.organizational_drive_root = drive_root;
         self.scoped(Some(drive), folder)
     }
 
     pub fn holds_scoped_removals(&self) -> bool {
         self.pilot_drive.is_some()
+    }
+
+    /// Revalidate ancestry for actions based on a previous sync round.
+    pub async fn require_organizational_scope(&self, id: &str) -> Result<()> {
+        if self.holds_scoped_removals() && self.item(id).await?.is_none() {
+            return Err(Error::Status {
+                status: 412,
+                what: "verifying the selected organizational folder".into(),
+                body: String::new(),
+            });
+        }
+        Ok(())
     }
 
     /// The scope's root folder, if the client is [`Graph::scoped`].
@@ -1231,6 +1267,13 @@ impl Graph {
         match &self.scope {
             Some(id) => {
                 let it = match &self.pilot_drive {
+                    Some(drive) if self.organizational_drive_root => {
+                        let root = self.drive_root(drive).await?;
+                        if root.id != *id || !root.is_root() || !root.is_folder() || root.is_deleted() {
+                            return Err(Error::Invalid("The selected organizational drive root changed"));
+                        }
+                        root
+                    }
                     Some(drive) => self.organizational_folder(drive, id).await?,
                     None => {
                         self.get(&format!("{}/items/{}?$select={ITEM_SELECT}", self.drive_url(), encode_id(id))).await?
@@ -1265,6 +1308,9 @@ impl Graph {
     /// `None` if the item no longer exists.
     pub async fn item(&self, id: &str) -> Result<Option<DriveItem>> {
         if let (Some(drive), Some(root)) = (&self.pilot_drive, &self.scope) {
+            if id == root && self.organizational_drive_root {
+                return self.root().await.map(Some);
+            }
             let mut current = id.to_owned();
             let mut inspected = None;
             for _ in 0..256 {
@@ -1285,7 +1331,7 @@ impl Graph {
                     inspected = Some(item);
                 }
             }
-            return Err(Error::Invalid("The organizational pilot item ancestry could not be verified"));
+            return Err(Error::Invalid("The organizational item ancestry could not be verified"));
         }
         match self.get(&format!("{}/items/{}?$select={ITEM_SELECT}", self.drive_url(), encode_id(id))).await {
             Ok(it) => Ok(Some(self.rooted(it))),
@@ -1326,6 +1372,7 @@ impl Graph {
     /// A file's earlier versions in OneDrive, newest first (the current one
     /// included, first). Read-only.
     pub async fn versions(&self, id: &str) -> Result<Vec<crate::model::FileVersion>> {
+        self.require_organizational_scope(id).await?;
         let mut url = format!("{}/items/{}/versions", self.drive_url(), encode_id(id));
         let mut out = Vec::new();
         loop {
@@ -1352,6 +1399,7 @@ impl Graph {
     /// without one), its time (`lastModifiedDateTime`) and size. `None` if
     /// it no longer exists.
     pub async fn current_version(&self, id: &str) -> Result<Option<(Option<String>, crate::model::FileVersion)>> {
+        self.require_organizational_scope(id).await?;
         let url =
             format!("{}/items/{}?$select=id,eTag,cTag,size,lastModifiedDateTime", self.drive_url(), encode_id(id));
         match self.get::<serde_json::Value>(&url).await {
@@ -1372,6 +1420,7 @@ impl Graph {
         version: &str,
         out: &mut (dyn std::io::Write + Send),
     ) -> Result<u64> {
+        self.require_organizational_scope(id).await?;
         let url = format!("{}/items/{}/versions/{}/content", self.drive_url(), encode_id(id), encode_id(version));
         // Only the redirect is read here; the content comes through
         // `download_to`, with its transfer timeout and stall detection.
@@ -1616,6 +1665,7 @@ impl Graph {
     /// A deltaLink for "now" without enumerating anything.
     pub async fn latest_cursor(&self) -> Result<String> {
         let page = match (&self.pilot_drive, &self.scope) {
+            (Some(drive), _) if self.organizational_drive_root => return self.drive_root_delta_cursor(drive).await,
             (Some(drive), Some(folder)) => self.probe_folder_delta(drive, folder, None).await?,
             _ => self.page(&format!("{}/delta?token=latest", self.top_url())).await?,
         };

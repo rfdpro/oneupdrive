@@ -222,13 +222,13 @@ async fn run_main() -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    if std::env::args_os().any(|arg| arg == "--org-pilot") {
+    if cfg!(debug_assertions) || std::env::args_os().any(|arg| arg == "--org-pilot") {
         // The engine's debug-build future exceeds Windows' default main stack.
         return std::thread::Builder::new()
             .stack_size(16 << 20)
             .spawn(run_main)?
             .join()
-            .unwrap_or_else(|_| anyhow::bail!("The organizational pilot agent panicked."));
+            .unwrap_or_else(|_| anyhow::bail!("The sync agent panicked."));
     }
     run_main()
 }
@@ -276,13 +276,15 @@ async fn run(args: Args) -> Result<()> {
         None
     };
     let _lock = DirLock::acquire(dir)?;
+    let work = if pilot.is_none() { oneup_app::organization::read(dir)? } else { None };
+    let _pin = work.as_ref().map(|_| oneup_app::organization::pin_data(dir)).transpose()?;
     if let Some(pilot) = &pilot {
         pilot.verify_agent_pair()?;
     }
     LOCKED.store(true, Relaxed);
     problem::clear_stopped(dir);
     // So Explorer's commands can find this data folder from a file's path.
-    if pilot.is_none() {
+    if pilot.is_none() && work.is_none() {
         oneup_app::datafolders::record(dir);
     }
     // A vault pair (oneup_app::vaultpair) syncs only while unlocked.
@@ -298,9 +300,14 @@ async fn run(args: Args) -> Result<()> {
     // read once here; the bandwidth caps every round.
     let settings = oneup_app::config::kept(dir, oneup_app::config::load_agent(dir))?;
     // An extra folder pair lists only its own folder (oneup_app::pairs).
-    let graph = match &pilot {
-        Some(pilot) => pilot.graph(settings.requests()).await?,
-        None => {
+    let graph = match (&pilot, &work) {
+        (Some(pilot), _) => pilot.graph(settings.requests()).await?,
+        (None, Some(account)) => {
+            let store = setup::open_store(dir, settings.cache_kib())?;
+            sync::pairing(&store).context("Choose the work sync folder with oneup sync --drive-id.")?;
+            oneup_app::organization::saved_graph(dir, account, &store, settings.requests())?
+        }
+        (None, None) => {
             let http = setup::http()?;
             let auth = setup::auth(dir, args.client_id.as_deref(), &http)?;
             if !auth.is_signed_in()? {
@@ -309,6 +316,9 @@ async fn run(args: Args) -> Result<()> {
             Arc::new(oneup_app::pairs::scoped(dir, Graph::new(http, auth, settings.requests()))?)
         }
     };
+    if work.is_some() {
+        oneup_app::datafolders::record(dir);
+    }
     let priority_set = match oneup_sys::priority::set_background(settings.background) {
         Ok(()) => true,
         Err(e) => {
@@ -733,7 +743,7 @@ async fn agent(
     if store.read(|o| o.meta_get(KEY_PRESET))?.is_none() {
         anyhow::bail!("no exclusion choice recorded; run `oneup sync` once first");
     }
-    if !graph.holds_scoped_removals() {
+    if !oneup_app::org_pilot::is_pilot(dir)? {
         prepare_registration(dir, &store).await;
     }
     // What listing skips; each round works it out again from the rules.

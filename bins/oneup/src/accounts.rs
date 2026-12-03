@@ -47,7 +47,7 @@ pub fn read(dir: &Path) -> Option<Account> {
     Some(Account {
         dir: dir.to_path_buf(),
         name,
-        signed_in: oneup_graph::usable_sign_in(&dir.join("token.dpapi")),
+        signed_in: crate::organization::signed_in(dir),
         test_account: dir.join("test-account.txt").is_file(),
         default,
     })
@@ -65,7 +65,9 @@ pub fn list() -> Vec<Account> {
             let leaf = e.file_name().to_string_lossy().into_owned();
             // Only folders that hold an account (spike leftovers have no sign-in).
             if leaf.starts_with(PREFIX)
-                && (e.path().join("token.dpapi").is_file() || e.path().join(NAME_FILE).is_file())
+                && (e.path().join("token.dpapi").is_file()
+                    || e.path().join(NAME_FILE).is_file()
+                    || crate::organization::is_work(&e.path()).unwrap_or(false))
             {
                 dirs.push(e.path());
             }

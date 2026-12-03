@@ -49,6 +49,7 @@ pub mod org_pilot;
 pub mod org_profile;
 pub mod org_read;
 pub mod org_view;
+pub mod organization;
 pub mod ownfile;
 pub mod pace;
 pub mod pairs;

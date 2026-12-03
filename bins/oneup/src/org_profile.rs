@@ -178,7 +178,7 @@ impl TokenStore for OrgProfileStore {
         }
         crate::ownfile::write(&self.path, &sealed)?;
         *initialized = true;
-        Ok(())
+        self.note_refused(false)
     }
 
     fn clear(&self) -> oneup_graph::Result<()> {
@@ -187,11 +187,22 @@ impl TokenStore for OrgProfileStore {
             fs::remove_file(&self.path)?;
             *initialized = false;
         }
+        self.note_refused(false)
+    }
+
+    fn note_refused(&self, refused: bool) -> oneup_graph::Result<()> {
+        let note = self.path.with_extension("refused");
+        let exists = check_file_entry(&note)?;
+        if refused {
+            crate::ownfile::write(&note, b"")?;
+        } else if exists {
+            fs::remove_file(note)?;
+        }
         Ok(())
     }
 }
 
-fn pin_directory(path: &Path, create: bool) -> Result<File> {
+pub(crate) fn pin_directory(path: &Path, create: bool) -> Result<File> {
     if create {
         match fs::create_dir(path) {
             Ok(()) => {}
@@ -222,7 +233,7 @@ fn pin_directory(path: &Path, create: bool) -> Result<File> {
     Ok(directory)
 }
 
-fn require_unsynced(path: &Path) -> Result<()> {
+pub(crate) fn require_unsynced(path: &Path) -> Result<()> {
     if oneup_cfapi::provider::registration(path).is_some() {
         bail!("Qualification profiles must be outside sync roots.");
     }

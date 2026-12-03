@@ -211,7 +211,8 @@ pub async fn run(mut store: Store, graph: Arc<Graph>, rules: ExcludeSet, opts: &
     // there (`crate::carryover`), before anything is listed or planned.
     let mut carried = false;
     let new_pair = !opts.dry_run && store.read(|o| o.meta_get(KEY_LOCAL))?.is_none();
-    if new_pair && let Some(said) = crate::carryover::apply(&opts.data_dir, &mut store, &opts.local, &opts.remote)? {
+    let can_migrate = new_pair && !graph.holds_scoped_removals();
+    if can_migrate && let Some(said) = crate::carryover::apply(&opts.data_dir, &mut store, &opts.local, &opts.remote)? {
         println!("{said}");
         carried = true;
     }
@@ -220,7 +221,7 @@ pub async fn run(mut store: Store, graph: Arc<Graph>, rules: ExcludeSet, opts: &
         // Paired now: the app's choices are used.
         crate::carryover::mark_applied(&opts.data_dir)?;
     }
-    if new_pair && let Some(said) = crate::appleftovers::after_move_over(&opts.data_dir, &opts.local) {
+    if can_migrate && let Some(said) = crate::appleftovers::after_move_over(&opts.data_dir, &opts.local) {
         // The OneDrive app's folder is OneUpDrive's now: what the app left
         // in the registry goes.
         println!("{said}");
@@ -342,7 +343,7 @@ async fn prepare(
 
     // ---- remote: bring the mirror up to date, find (or create) the folder
     store = mirror(&graph, store, &rules).await?;
-    if first {
+    if first && !graph.holds_scoped_removals() {
         // The OneDrive app's old folder goes only with the account it synced.
         crate::moveover::refuse_other_account(&store, &local, &opts.data_dir)?;
     }
@@ -365,7 +366,9 @@ async fn prepare(
         store.write(|o| {
             o.meta_set(KEY_LOCAL, &local.to_string_lossy())?;
             o.meta_set(KEY_REMOTE, &remote_path)?;
-            crate::moveover::note_app_folder(o, &local)?;
+            if !graph.holds_scoped_removals() {
+                crate::moveover::note_app_folder(o, &local)?;
+            }
             o.meta_set(KEY_TOKEN, &token)
         })?;
     }

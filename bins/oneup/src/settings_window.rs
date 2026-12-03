@@ -703,6 +703,11 @@ mod win {
                 if flag(args, "shared") {
                     a.push("--shared-folders".into());
                 }
+                if flag(args, "work") && !oneup_app::organization::is_work(dir)? {
+                    let tenant: oneup_graph::auth::TenantId = text(args, "tenant").parse()?;
+                    let user: oneup_graph::auth::OrganizationalUserId = text(args, "user").parse()?;
+                    a.extend(["--tenant".into(), tenant.to_string().into(), "--user".into(), user.to_string().into()]);
+                }
                 let out = Value::from(oneup(a).await?);
                 // Agents waiting to try again try now: this sign-in is theirs too.
                 for d in std::iter::once(dir.to_path_buf()).chain(oneup_app::launch::children(dir)) {

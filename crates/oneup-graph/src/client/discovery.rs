@@ -114,6 +114,12 @@ impl Graph {
     pub(super) async fn pilot_mirror_page(&self, drive: &str, link: &str) -> Result<Page> {
         let invalid = || Error::Invalid("Invalid organizational pilot mirror address");
         let url = discovery_url(link)?;
+        if self.organizational_drive_root {
+            let first = format!("{}/root/delta", self.discovery_drive_url(drive)?);
+            if discovery_continuation(&discovery_url(&first)?, link).is_ok() {
+                return self.drive_root_delta_page(drive, Some(link)).await;
+            }
+        }
         let mut parts = url.path_segments().ok_or_else(invalid)?.rev();
         let action = parts.next().and_then(decoded_segment).ok_or_else(invalid)?;
         let id = parts.next().and_then(decoded_segment).ok_or_else(invalid)?;
@@ -925,6 +931,51 @@ mod tests {
         assert_eq!(file.quick_xor_hash(), Some([0; 20]));
         let folder = graph.organizational_folder("b!abc", "folder").await.unwrap();
         assert_eq!(folder.parent_id(), Some("root"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn scoped_writes_and_download_links_refuse_a_descendant_of_a_moved_folder() {
+        let (mut graph, server) = fixture(|_| {
+            (0..2).flat_map(|_| [
+                Reply::json(
+                    format!("/drives/drive/items/file?$select={ITEM_SELECT},remoteItem"),
+                    json!({"id":"file", "file":{}, "eTag":"unchanged", "parentReference":{"id":"parent", "driveId":"drive"}}),
+                ),
+                Reply::json(
+                    format!("/drives/drive/items/parent?$select={ITEM_SELECT},remoteItem"),
+                    json!({"id":"parent", "folder":{}, "parentReference":{"id":"outside", "driveId":"drive"}}),
+                ),
+                Reply::json(
+                    format!("/drives/drive/items/outside?$select={ITEM_SELECT},remoteItem"),
+                            json!({"id":"outside", "folder":{}, "root":{}, "parentReference":{"driveId":"drive"}}),
+                ),
+            ]).collect()
+        }).await;
+        set_office_tenant(&mut graph).await;
+        let graph = graph.organizational_sync("drive", "selected", false);
+        let error =
+            graph.upload_small("parent", "file.txt", Some(("file", "unchanged")), b"fixture").await.unwrap_err();
+        assert_eq!(error.status(), Some(412));
+        assert!(graph.download_info_for("file", true).await.unwrap().is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn whole_drive_sync_reopens_its_validated_delta_cursor() {
+        let (mut graph, server) = fixture(|base| {
+            let resume = format!("{base}/drives/drive/root/delta?token=next");
+            vec![
+                Reply::json(format!("/drives/drive/root?$select={ITEM_SELECT},remoteItem"), json!({"id":"root", "root":{}, "folder":{}})),
+                Reply::json("/drives/drive/root/delta?token=latest", json!({"value":[], "@odata.deltaLink":resume})),
+                Reply::json("/drives/drive/root/delta?token=next", json!({"value":[{"id":"file", "file":{}, "parentReference":{"id":"root", "driveId":"drive"}}], "@odata.deltaLink":resume})),
+            ]
+        }).await;
+        set_office_tenant(&mut graph).await;
+        let graph = graph.organizational_sync("drive", "root", true);
+        assert_eq!(graph.root().await.unwrap().id, "root");
+        let cursor = graph.latest_cursor().await.unwrap();
+        assert_eq!(graph.page(&cursor).await.unwrap().value[0].id, "file");
         server.await.unwrap();
     }
 

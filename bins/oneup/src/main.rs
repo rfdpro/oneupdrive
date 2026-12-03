@@ -41,7 +41,7 @@ mod upload_bench;
 mod vault;
 
 use oneup_app::setup::DirLock;
-use oneup_app::{setup, sync, test_account, versions};
+use oneup_app::{organization, setup, sync, test_account, versions};
 
 /// `oneup rules` options that change the rules: each of --exclude-path,
 /// --include-path and --suggest does one thing, so combining them with
@@ -68,6 +68,11 @@ struct Cli {
 enum Cmd {
     /// Sign in with your Microsoft account (opens your browser)
     Login(LoginArgs),
+    /// Browse a signed-in work account's drives, libraries and folders
+    Organization {
+        #[command(subcommand)]
+        cmd: OrganizationCmd,
+    },
     /// Sign out and forget the stored credentials
     Logout,
     /// Build or update the local mirror of your OneDrive's file list (read-only)
@@ -866,6 +871,12 @@ enum Cmd {
 
 #[derive(clap::Args)]
 struct LoginArgs {
+    /// Entra directory (tenant) ID for a work or school sign-in
+    #[arg(long, requires = "user", conflicts_with_all = ["test_account", "shared_folders"])]
+    tenant: Option<oneup_graph::auth::TenantId>,
+    /// Object ID of the work or school user in this tenant
+    #[arg(long, requires = "tenant")]
+    user: Option<oneup_graph::auth::OrganizationalUserId>,
     /// Developers only: sign in a dedicated *test* account with write access.
     /// Needs its own --data-dir (never the default one) and shows Microsoft's
     /// account picker, so your usual account stays signed in everywhere
@@ -875,6 +886,20 @@ struct LoginArgs {
     /// permission, asked for only with this)
     #[arg(long)]
     shared_folders: bool,
+}
+
+#[derive(Subcommand)]
+enum OrganizationCmd {
+    /// List the account's visible OneDrive drives
+    Drives,
+    /// List document libraries at a SharePoint site URL
+    Libraries { site_url: String },
+    /// List direct child folders in a drive or folder
+    Folders {
+        drive_id: String,
+        #[arg(long)]
+        folder_id: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -1003,7 +1028,13 @@ struct SyncArgs {
     /// The OneDrive folder, as a path from the top of your OneDrive (e.g.
     /// /Sync-Test). Created if missing
     #[arg(long)]
-    remote: String,
+    remote: Option<String>,
+    /// Work or school drive ID or SharePoint document library ID
+    #[arg(long, conflicts_with = "remote")]
+    drive_id: Option<String>,
+    /// Limit the work sync to this folder ID
+    #[arg(long, requires = "drive_id")]
+    folder_id: Option<String>,
     /// Show what the first round would do, and change nothing
     #[arg(long)]
     dry_run: bool,
@@ -1813,9 +1844,54 @@ async fn run() -> Result<()> {
         );
     }
     match &cli.cmd {
-        Cmd::Login(args) if args.test_account => login_test_account(&cli, args.shared_folders).await,
-        Cmd::Login(args) => login(&cli, args.shared_folders).await,
+        Cmd::Login(args) => {
+            let dir = data_dir(&cli)?;
+            let saved = organization::read(&dir)?;
+            if let (Some(tenant), Some(user)) = (&args.tenant, &args.user) {
+                let client = cli
+                    .client_id
+                    .as_deref()
+                    .or(saved.as_ref().map(|a| a.client.as_str()))
+                    .or(setup::BUILT_CLIENT_ID)
+                    .context("Set ONEUP_CLIENT_ID or pass --client-id.")?;
+                login_work(
+                    &dir,
+                    organization::Account {
+                        tenant: tenant.clone(),
+                        user: user.clone(),
+                        client: client.to_ascii_lowercase(),
+                    },
+                )
+                .await
+            } else if let Some(account) = saved {
+                anyhow::ensure!(
+                    !args.test_account && !args.shared_folders,
+                    "Use oneup login to renew this work sign-in."
+                );
+                if let Some(client) = &cli.client_id {
+                    anyhow::ensure!(
+                        client.eq_ignore_ascii_case(&account.client),
+                        "This work account uses a different application ID."
+                    );
+                }
+                login_work(&dir, account).await
+            } else if args.test_account {
+                login_test_account(&cli, args.shared_folders).await
+            } else {
+                login(&cli, args.shared_folders).await
+            }
+        }
+        Cmd::Organization { cmd } => browse_work(&data_dir(&cli)?, cmd).await,
         Cmd::Logout => {
+            let dir = data_dir(&cli)?;
+            if let Some(account) = organization::read(&dir)? {
+                agent::stop(&dir).await?;
+                let _lock = DirLock::acquire(&dir)?;
+                let _pin = organization::pin_data(&dir)?;
+                account.auth(&dir, true)?.sign_out().await?;
+                println!("Signed out of the work account. The pair and local files were kept.");
+                return Ok(());
+            }
             auth(&cli, &http()?)?.sign_out().await?;
             // Without its marker, the folder reverts to read-only.
             test_account::remove(&data_dir(&cli)?)?;
@@ -2496,12 +2572,18 @@ async fn run() -> Result<()> {
                 Some(false) => {
                     setup::require_test_account(&dir)?;
                     let _lock = DirLock::acquire(&dir)?;
-                    let http = http()?;
-                    let auth = auth(&cli, &http)?;
-                    if !auth.is_signed_in()? {
-                        bail!("not signed in; run `oneup login --test-account` first");
-                    }
-                    let graph = Arc::new(Graph::new(http, auth, Aimd::new(4, 8)));
+                    let work = organization::read(&dir)?;
+                    let _pin = work.as_ref().map(|_| organization::pin_data(&dir)).transpose()?;
+                    let graph = if let Some(account) = &work {
+                        organization::saved_graph(&dir, account, &store, Aimd::new(4, 8))?
+                    } else {
+                        let http = http()?;
+                        let auth = auth(&cli, &http)?;
+                        if !auth.is_signed_in()? {
+                            bail!("not signed in; run `oneup login --test-account` first");
+                        }
+                        Arc::new(Graph::new(http, auth, Aimd::new(4, 8)))
+                    };
                     let got = oneup_app::ondemand::turn_off(&dir, store, graph).await?;
                     println!(
                         "Files On-Demand is off: downloaded {}; every file is an ordinary file on this PC again.",
@@ -2753,20 +2835,44 @@ async fn run() -> Result<()> {
             let dir = data_dir(&cli)?;
             setup::require_test_account(&dir)?;
             let _lock = DirLock::acquire(&dir)?;
+            let work = organization::read(&dir)?;
+            let _pin = work.as_ref().map(|_| organization::pin_data(&dir)).transpose()?;
+            let remote = if work.is_some() {
+                anyhow::ensure!(args.remote.is_none(), "Select the work folder by drive and folder ID.");
+                organization::check_local(&dir, &args.local)?;
+                "/".to_owned()
+            } else {
+                anyhow::ensure!(
+                    args.drive_id.is_none(),
+                    "Sign in to a work or school account before selecting a drive ID."
+                );
+                args.remote.clone().context("Pass --remote to select the OneDrive folder.")?
+            };
             let preset = exclusion_choice(&cli, args.exclude, args.profile.memory_profile)?;
             let mut store = open_store(&cli, args.profile.memory_profile)?;
             store.write(|o| o.meta_set("exclude_preset", preset.name()))?;
-            let http = http()?;
-            let auth = auth(&cli, &http)?;
-            if !auth.is_signed_in()? {
-                bail!("not signed in; run `oneup login --test-account` first");
-            }
             let requests = oneup_app::config::load_agent(&dir).unwrap_or_default().requests();
-            let graph = Arc::new(Graph::new(http, auth, requests));
+            let graph = if let Some(account) = &work {
+                organization::graph(
+                    &dir,
+                    account,
+                    &mut store,
+                    requests,
+                    args.drive_id.as_deref().map(|drive| (drive, args.folder_id.as_deref())),
+                )
+                .await?
+            } else {
+                let http = http()?;
+                let auth = auth(&cli, &http)?;
+                if !auth.is_signed_in()? {
+                    bail!("not signed in; run `oneup login --test-account` first");
+                }
+                Arc::new(Graph::new(http, auth, requests))
+            };
             let opts = sync::Options {
                 data_dir: dir.clone(),
                 local: args.local.clone(),
-                remote: args.remote.clone(),
+                remote,
                 dry_run: args.dry_run,
                 preview_limit: args.limit,
                 pair_only: args.pair_only,
@@ -3135,6 +3241,74 @@ async fn history(path: &std::path::Path, open: Option<usize>, restore: Option<us
 fn open_browser(url: &str) {
     println!("Opening your browser to sign in. If it doesn't open, visit:\n\n{url}\n");
     let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
+}
+
+async fn login_work(dir: &Path, account: organization::Account) -> Result<()> {
+    if let Some(saved) = organization::read(dir)? {
+        anyhow::ensure!(saved == account, "Use a separate data folder for a different work account or application.");
+        agent::stop(dir).await?;
+    } else {
+        organization::check_new_account(dir)?;
+    }
+    let _lock = DirLock::acquire(dir)?;
+    let _pin = organization::pin_data(dir)?;
+    organization::register(dir, &account)?;
+    let auth = account.auth(dir, true)?;
+    organization::sign_in(&auth).await?;
+    println!("Signed in to your work or school account. Use oneup organization to browse its drives.");
+    Ok(())
+}
+
+async fn browse_work(dir: &Path, cmd: &OrganizationCmd) -> Result<()> {
+    use oneup_graph::DriveKind;
+
+    let account = organization::read(dir)?.context("Sign in with a tenant ID and work or school user ID first.")?;
+    let _pin = organization::pin_data(dir)?;
+    let auth = account.auth(dir, false)?;
+    let graph = Graph::new(http()?, auth, Aimd::new(1, 2));
+    let site = if let OrganizationCmd::Libraries { site_url } = cmd {
+        Some(graph.site_by_url(site_url).await.map_err(oneup_app::org_read::safe_error)?.id)
+    } else {
+        None
+    };
+    let folder = if let OrganizationCmd::Folders { drive_id, folder_id } = cmd {
+        let root = oneup_app::org_read::inventory_root(&graph, drive_id).await?;
+        let folder = folder_id.as_deref().unwrap_or(&root);
+        oneup_app::org_read::Scope { graph: &graph, drive: drive_id, root: &root, folder }
+            .verify_folder(folder)
+            .await?;
+        Some((drive_id, folder.to_string()))
+    } else {
+        None
+    };
+    let mut next = None;
+    // Stream one page at a time, including for large libraries.
+    loop {
+        if let Some((drive, folder)) = &folder {
+            let page = graph
+                .drive_children_page(drive, folder, next.as_deref())
+                .await
+                .map_err(oneup_app::org_read::safe_error)?;
+            for item in page.value.into_iter().filter(|item| item.is_folder()) {
+                println!("{}", serde_json::json!({"id": item.id, "name": item.name}));
+            }
+            next = page.next_link;
+        } else {
+            let page = match site.as_deref() {
+                Some(site) => graph.site_drives_page(site, next.as_deref()).await,
+                None => graph.organizational_drives_page(next.as_deref()).await,
+            }
+            .map_err(oneup_app::org_read::safe_error)?;
+            let kind = if site.is_some() { DriveKind::DocumentLibrary } else { DriveKind::Business };
+            for drive in page.value.into_iter().filter(|drive| drive.kind() == kind) {
+                println!("{}", serde_json::json!({"id": drive.id, "name": drive.name}));
+            }
+            next = page.next_link;
+        }
+        if next.is_none() {
+            return Ok(());
+        }
+    }
 }
 
 async fn login(cli: &Cli, shared: bool) -> Result<()> {

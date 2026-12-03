@@ -287,8 +287,8 @@ impl GraphCloud {
     async fn link(&self, id: &str) -> Result<(Option<DownloadInfo>, bool), CloudError> {
         // A file the user opens: its own link, read without waiting
         // behind background transfers for a request permit.
-        if !self.budgeted {
-            let info = self.graph.download_info_for(id, true).await.map_err(map)?;
+        if !self.budgeted || self.graph.holds_scoped_removals() {
+            let info = self.graph.download_info_for(id, !self.budgeted).await.map_err(map)?;
             return Ok((info, false));
         }
         let ids = loop {
@@ -356,6 +356,9 @@ impl GraphCloud {
 
     /// Reads the next coming downloads' links, if [`Links::refill`] says so.
     async fn refill(&self) {
+        if self.graph.holds_scoped_removals() {
+            return;
+        }
         let ids = self.links().refill(Instant::now());
         if !ids.is_empty() {
             self.read_links(Reading { cloud: self, ids }, None).await;
@@ -450,10 +453,14 @@ struct GraphSession<'a> {
     graph: &'a Graph,
     /// Pre-authenticated; never log it.
     url: String,
+    destination: &'a str,
 }
 
 impl Session for GraphSession<'_> {
     async fn put(&self, start: u64, total: u64, bytes: &[u8]) -> oneup_graph::Result<Fragment> {
+        if start + bytes.len() as u64 == total {
+            self.graph.require_organizational_scope(self.destination).await?;
+        }
         self.graph.upload_fragment(&self.url, start, total, bytes).await
     }
     async fn status(&self) -> oneup_graph::Result<Option<u64>> {
@@ -957,6 +964,7 @@ impl Cloud for GraphCloud {
             oneup_graph::Error::Http(ref error) if error.is_decode() => CloudError::Connection(e.summary()),
             e => map(e),
         })?;
+        self.graph.require_organizational_scope(&pre.id.0).await.map_err(map)?;
         self.timings.record("download: content", started);
         Ok(None)
     }
@@ -1004,12 +1012,17 @@ impl Cloud for GraphCloud {
                 modified_ms,
             };
             let graph = &self.graph;
+            let destination = replace.map_or(parent.0.as_str(), |(id, _)| id);
             let open = || async move {
                 let url = graph.upload_session(&parent.0, name, replace, modified_ms).await.map_err(map)?;
-                Ok((url.clone(), GraphSession { graph, url }))
+                Ok((url.clone(), GraphSession { graph, url, destination }))
             };
-            let item =
-                upload_resuming(&self.kept, key, &self.sizer, src, open, |url| GraphSession { graph, url }).await?;
+            let item = upload_resuming(&self.kept, key, &self.sizer, src, open, |url| GraphSession {
+                graph,
+                url,
+                destination,
+            })
+            .await?;
             self.timings.record("upload: session", started);
             item
         };
@@ -1168,6 +1181,18 @@ impl Cloud for GraphCloud {
     }
 
     async fn batch(&self, ops: &[Meta]) -> Vec<Result<MetaDone, CloudError>> {
+        if self.graph.holds_scoped_removals() {
+            let mut out = Vec::with_capacity(ops.len());
+            for op in ops {
+                let result = match op {
+                    Meta::Mkdir { parent, name } => self.mkdir(parent, name).await.map(MetaDone::Item),
+                    Meta::Move { pre, to, name } => self.move_item(pre, to, name).await.map(MetaDone::Item),
+                    Meta::Delete { pre } => self.delete(pre).await.map(|()| MetaDone::Deleted),
+                };
+                out.push(result);
+            }
+            return out;
+        }
         use oneup_graph::client::{BATCH_MAX, BatchReq};
         let mut out: Vec<Option<Result<MetaDone, CloudError>>> =
             std::iter::repeat_with(|| None).take(ops.len()).collect();

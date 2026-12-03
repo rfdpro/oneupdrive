@@ -52,6 +52,9 @@ pub fn auth(dir: &Path, client_id: Option<&str>, http: &reqwest::Client) -> Resu
     }
     // A vault pair signs in as its main data folder does.
     let dir = &crate::vaultpair::main_dir(dir);
+    if crate::organization::is_work(dir)? {
+        bail!("Use oneup organization to browse work drives and oneup sync to select a work folder.");
+    }
     let test = test_account::load(dir)?;
     let client_id = match (client_id, &test) {
         (Some(c), Some(t)) if c != t.client_id => {

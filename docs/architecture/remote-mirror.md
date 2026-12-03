@@ -96,11 +96,19 @@ The Office metadata check addresses a single file by its drive and item IDs. It 
 
 When Windows requests file content, the provider matches the placeholder to the inventory and checks the file's current version and folder ancestry through Graph. It stages the stream in an exclusive, delete-on-close file outside the Explorer folder. It checks size and hash, then rereads the version and ancestry before transferring the first byte to Windows. Each profile stages at most one file at a time. The view has no path to cloud mutations. [Cloud Files directory population](https://learn.microsoft.com/en-us/windows/win32/api/cfapi/ne-cfapi-cf_operation_transfer_placeholders_flags) · [Microsoft Graph content downloads](https://learn.microsoft.com/en-us/graph/api/driveitem-get-content?view=graph-rest-1.0)
 
-`oneup_remote::organization` validates each page before ingesting live items. Ambiguous removals and incomplete entries block the page. A row that names another drive or contains a shortcut target also blocks the page. The inventory supports metadata qualification. Sync planning and effects use the product's Personal mirror. [Data safety](data-safety.md)
+`oneup_remote::organization` validates each page before ingesting live items. Ambiguous removals and incomplete entries block the page. A row that names another drive or contains a shortcut target also blocks the page. The inventory supports metadata qualification. [Data safety](data-safety.md)
 
 The organizational inventory takes its changes from the drive-root feed. A folder-scoped feed can report a move outside the selected folder with a `deleted` facet even though the item is still live elsewhere on the drive. The lab verifier checks that result against the drive-root feed, which reports the same item ID with its new parent. A folder-scoped tombstone provides evidence about membership in that folder. [Microsoft Graph change tracking](https://learn.microsoft.com/en-us/graph/api/driveitem-delta?view=graph-rest-1.0)
 
 The two-way lab pilot binds the test account, drive, synthetic folder, and both temporary directory identities in a DPAPI manifest. The sync database records the digest of that binding. The normal mirror reads the selected folder and checks continuation destinations. A scoped tombstone removes rows from the mirror without adding remote deletion or restore evidence. The normal planner can then hold the local replica as missing from the remote view. Files On-Demand uses the same registration, planner, and hydrator as the Personal agent.
+
+## Work and school sync pairs
+
+The main data folder binds a tenant, user object ID, and app registration to the Windows user and physical directory. A separate profile holds the delegated refresh credential. Sign-out clears that credential and keeps the account and pair binding. Browser sign-in and token refresh verify the signed-in user through Graph.
+
+The sync database links the account to an explicit drive ID, drive root ID, and selected folder ID. The first comparison records the selection. The normal agent reopens that pair through `--data-dir` and uses the shared planner, gate, effects, and Files On-Demand provider. Whole-drive pairs use that drive's root change feed. Subfolder pairs use the selected folder's feed. Both hold removals without remote deletion evidence.
+
+Before acting on stored metadata, the Graph adapter checks current ancestry for organizational writes and downloads. Metadata changes go through individual requests. Upload sessions also check scope before the final fragment. Downloads check it again before the executor or hydrator accepts the staged content. Graph applies the item's eTag to conditional writes. The ancestry read and the write are separate requests, so a concurrent move in that interval can still race the check.
 
 ## Testing
 `crates/oneup-remote/tests/mirror.rs` runs the real engine against an in-memory fake OneDrive. The fake reproduces Graph's measured behaviour: paging, re-emitted folders, current-state deltas, moved folders without contents, top-only deletes. It can also scramble delivery order and fail mid-run.
