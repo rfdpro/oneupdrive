@@ -11,9 +11,10 @@ use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_CANNOT_BREAK_OPLOCK,
-    ERROR_CANNOT_GRANT_REQUESTED_OPLOCK, ERROR_DELETE_PENDING, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
-    ERROR_HANDLE_EOF, ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION, ERROR_NO_MORE_FILES, ERROR_OPLOCK_NOT_GRANTED,
-    ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, HANDLE, WIN32_ERROR,
+    ERROR_CANNOT_GRANT_REQUESTED_OPLOCK, ERROR_CLOUD_FILE_IN_USE, ERROR_DELETE_PENDING, ERROR_FILE_EXISTS,
+    ERROR_FILE_NOT_FOUND, ERROR_HANDLE_EOF, ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION, ERROR_NO_MORE_FILES,
+    ERROR_OPLOCK_NOT_GRANTED, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE, HANDLE,
+    WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, DELETE, ExtendedFileIdType, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
@@ -52,6 +53,26 @@ pub enum Error {
     DirParse(#[from] crate::dirent::DirParseError),
 }
 
+const BUSY_ERRORS: &[WIN32_ERROR] = &[
+    ERROR_SHARING_VIOLATION,
+    ERROR_LOCK_VIOLATION,
+    ERROR_OPLOCK_NOT_GRANTED,
+    ERROR_CANNOT_GRANT_REQUESTED_OPLOCK,
+    ERROR_CANNOT_BREAK_OPLOCK,
+    ERROR_CLOUD_FILE_IN_USE,
+    ERROR_USER_MAPPED_FILE,
+];
+
+/// Recognises the same sharing and oplock refusals on standard I/O paths.
+pub fn io_is_busy(error: &std::io::Error) -> bool {
+    error.raw_os_error().is_some_and(|raw| BUSY_ERRORS.iter().any(|code| raw as u32 == code.0))
+}
+
+/// Recognises the corresponding HRESULTs from Windows APIs.
+pub fn windows_error_is_busy(error: &windows::core::Error) -> bool {
+    BUSY_ERRORS.iter().any(|code| error.code() == code.to_hresult())
+}
+
 impl Error {
     /// Whether the OS refused access (ACLs), as opposed to the item being gone
     /// or the call failing for another reason. Scanners count these and move on.
@@ -68,13 +89,7 @@ impl Error {
     /// Another program has the item open in a way that excludes us (or,
     /// for [`Volume::open_watched`], mapped for writing).
     pub fn is_busy(&self) -> bool {
-        self.is(&[
-            ERROR_SHARING_VIOLATION,
-            ERROR_LOCK_VIOLATION,
-            ERROR_OPLOCK_NOT_GRANTED,
-            ERROR_CANNOT_GRANT_REQUESTED_OPLOCK,
-            ERROR_CANNOT_BREAK_OPLOCK,
-        ])
+        matches!(self, Self::Win32 { source, .. } if windows_error_is_busy(source))
     }
 
     /// The target name is taken.
@@ -272,6 +287,36 @@ pub fn open_path_for_attributes(path: &Path) -> Result<Handle> {
     )
 }
 
+/// Verify the identity of a search hit using a read-only attributes handle.
+pub fn search_identity(path: &Path) -> Result<(u64, FileId)> {
+    let handle = open_shared(
+        path,
+        FILE_READ_ATTRIBUTES.0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+    )?;
+    file_id(&handle)
+}
+
+/// Check that the caller can list this ordinary directory without following
+/// its reparse point or enumerating any contents.
+pub fn search_listable(path: &Path) -> bool {
+    search_open_dir(path).and_then(|handle| attribute_tag(&handle)).is_ok_and(|(attrs, _)| {
+        attrs & (crate::dirent::FILE_ATTRIBUTE_DIRECTORY | crate::dirent::FILE_ATTRIBUTE_REPARSE_POINT)
+            == crate::dirent::FILE_ATTRIBUTE_DIRECTORY
+    })
+}
+
+/// Open a directory for search with access to its listing and attributes.
+pub fn search_open_dir(path: &Path) -> Result<Handle> {
+    open_shared(
+        path,
+        FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+    )
+}
+
 /// Opens one of OneUpDrive's own **dehydrated** placeholders with attribute
 /// and delete access only. Data access would make Windows download it
 /// (measured: even with `FILE_FLAG_OPEN_NO_RECALL`). Without data access,
@@ -352,6 +397,11 @@ impl Volume {
         let handle = open(Path::new(&device), FILE_TRAVERSE.0, FILE_FLAGS_AND_ATTRIBUTES(0))?;
         let hint = open(&root, FILE_READ_ATTRIBUTES.0, FILE_FLAG_BACKUP_SEMANTICS)?;
         Ok(Self { handle, hint, by_id: std::sync::atomic::AtomicU64::new(0) })
+    }
+
+    /// The serial of this open volume, even if its mount point changes.
+    pub fn serial(&self) -> Result<u64> {
+        file_id(&self.hint).map(|(serial, _)| serial)
     }
 
     /// How many times an item had to be opened by ID to be found or read
@@ -942,23 +992,30 @@ pub fn list_dir(dir: &Handle, buf: &mut [u8], out: &mut Vec<DirEntry>) -> Result
 /// `false` if it stopped early, so a large folder costs at most `max`
 /// entries and a buffer's worth.
 pub fn list_dir_upto(dir: &Handle, buf: &mut [u8], out: &mut Vec<DirEntry>, max: usize) -> Result<bool> {
-    let mut class = FileIdExtdDirectoryRestartInfo;
-    loop {
-        if out.len() > max {
-            return Ok(false);
+    let mut restart = true;
+    while out.len() <= max {
+        let Some(batch) = list_dir_batch(dir, buf, restart)? else { return Ok(true) };
+        out.extend(batch);
+        restart = false;
+    }
+    Ok(false)
+}
+
+/// Read one buffer of entries from a directory handle. Restart the first
+/// call for a listing and keep the same handle until it returns None.
+pub fn list_dir_batch(dir: &Handle, buf: &mut [u8], restart: bool) -> Result<Option<Vec<DirEntry>>> {
+    let class = if restart { FileIdExtdDirectoryRestartInfo } else { FileIdExtdDirectoryInfo };
+    // SAFETY: `buf` is valid and writable for `buf.len()` bytes.
+    let r =
+        unsafe { GetFileInformationByHandleEx(dir.raw(), class, buf.as_mut_ptr().cast::<c_void>(), buf.len() as u32) };
+    match r {
+        Ok(()) => {
+            let mut entries = parse_dir_buffer(buf)?;
+            entries.retain(|e| !e.is_dot());
+            Ok(Some(entries))
         }
-        // SAFETY: `buf` is valid and writable for `buf.len()` bytes.
-        let r = unsafe {
-            GetFileInformationByHandleEx(dir.raw(), class, buf.as_mut_ptr().cast::<c_void>(), buf.len() as u32)
-        };
-        class = FileIdExtdDirectoryInfo;
-        match r {
-            Ok(()) => out.extend(parse_dir_buffer(buf)?.into_iter().filter(|e| !e.is_dot())),
-            Err(e) if e.code() == ERROR_NO_MORE_FILES.to_hresult() || e.code() == ERROR_HANDLE_EOF.to_hresult() => {
-                return Ok(true);
-            }
-            Err(source) => return Err(Error::Win32 { op: "GetFileInformationByHandleEx(dir)", source }),
-        }
+        Err(e) if e.code() == ERROR_NO_MORE_FILES.to_hresult() || e.code() == ERROR_HANDLE_EOF.to_hresult() => Ok(None),
+        Err(source) => Err(Error::Win32 { op: "GetFileInformationByHandleEx(dir)", source }),
     }
 }
 

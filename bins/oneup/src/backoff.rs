@@ -9,7 +9,8 @@
 //! ([`version`]): once the item changes on either side (a new local stamp, a
 //! new cloud eTag), the new plan goes at once. Success ends it.
 
-use oneup_exec::Report;
+use oneup_exec::{Report, Skip};
+use oneup_store::retry::{BUSY_FILE, DATABASE_WAIT};
 use oneup_store::{Ops, Retry, RetryItem};
 use oneup_sync::Op;
 
@@ -43,7 +44,8 @@ pub fn item(op: &Op) -> Option<RetryItem<'_>> {
             oneup_sync::rewind::Step::Reset { remote, .. }
             | oneup_sync::rewind::Step::Remove { remote, .. }
             | oneup_sync::rewind::Step::RevertTo { remote, .. } => RetryItem::Remote(&remote.id),
-            oneup_sync::rewind::Step::Forget | oneup_sync::rewind::Step::RestoreKept { .. } => return None,
+            oneup_sync::rewind::Step::RestoreKept { item, .. } => RetryItem::Local(item.id),
+            oneup_sync::rewind::Step::Forget => return None,
         },
         Op::Pair { .. } | Op::Record(_) | Op::Forget(_) | Op::Hold { .. } => return None,
     })
@@ -69,6 +71,8 @@ pub fn until(o: &Ops<'_>, op: &Op, now_ms: i64) -> oneup_store::Result<Option<i6
 pub struct Recorded {
     /// The failures that now wait.
     pub waiting: usize,
+    /// Busy files that now wait.
+    pub busy: usize,
     /// When the first of them may go (Unix ms).
     pub first_ms: Option<i64>,
 }
@@ -79,7 +83,12 @@ pub struct Recorded {
 pub fn record(o: &Ops<'_>, report: &Report, now_ms: i64) -> oneup_store::Result<Recorded> {
     let mut out = Recorded::default();
     // Most rounds have nothing on record and nothing failed: no writes.
-    if !o.retry_any()? && report.failed.is_empty() {
+    let busy = report.skipped.iter().filter_map(|(op, skip)| match skip {
+        Skip::Busy => Some((op, BUSY_FILE)),
+        Skip::Database => Some((op, DATABASE_WAIT)),
+        _ => None,
+    });
+    if report.failed.is_empty() && busy.clone().next().is_none() && !o.retry_any()? {
         return Ok(out);
     }
     for op in &report.done {
@@ -91,6 +100,13 @@ pub fn record(o: &Ops<'_>, report: &Report, now_ms: i64) -> oneup_store::Result<
         if let Some(item) = item(op) {
             let r = o.retry_failed(item, &version(op), &error.message, error.connection, now_ms)?;
             out.waiting += 1;
+            out.first_ms = Some(out.first_ms.map_or(r.until_ms, |f| f.min(r.until_ms)));
+        }
+    }
+    for (op, reason) in busy {
+        if let Some(item) = item(op) {
+            let r = o.retry_failed(item, &version(op), reason, false, now_ms)?;
+            out.busy += 1;
             out.first_ms = Some(out.first_ms.map_or(r.until_ms, |f| f.min(r.until_ms)));
         }
     }
@@ -106,7 +122,11 @@ pub fn describe(r: &Retry, now_ms: i64) -> String {
         m if m < 60 => format!("in {m} min"),
         m => format!("in {} h {} min", m / 60, m % 60),
     };
-    format!("failed {times}; tried again {when} ({})", r.error)
+    if matches!(r.error.as_str(), BUSY_FILE | DATABASE_WAIT) {
+        format!("{}; tried again {when}", r.error)
+    } else {
+        format!("failed {times}; tried again {when} ({})", r.error)
+    }
 }
 
 #[cfg(test)]
@@ -136,7 +156,7 @@ mod tests {
         let mut s = Store::open_in_memory().unwrap();
         let op = upload((7, 9), "e1");
         let r = s.write(|o| record(o, &failed(&op), 0)).unwrap();
-        assert_eq!(r, Recorded { waiting: 1, first_ms: Some(60_000) });
+        assert_eq!(r, Recorded { waiting: 1, first_ms: Some(60_000), busy: 0 });
         let wait = |s: &Store, op: &Op, at| s.read(|o| until(o, op, at)).unwrap();
         assert_eq!(wait(&s, &op, 1_000), Some(60_000), "the same upload waits");
         assert_eq!(wait(&s, &op, 60_000), None, "until its time");
@@ -149,6 +169,26 @@ mod tests {
         s.write(|o| record(o, &done, 70_000)).unwrap();
         assert_eq!(wait(&s, &op, 70_000), None);
         assert!(!s.read(|o| o.retry_any()).unwrap());
+    }
+
+    #[test]
+    fn busy_files_and_databases_back_off_until_they_change_or_are_due() {
+        let op = upload((7, 9), "e1");
+        let other = upload((7, 10), "e1");
+        for (skip, reason) in [(Skip::Busy, BUSY_FILE), (Skip::Database, DATABASE_WAIT)] {
+            let mut store = Store::open_in_memory().unwrap();
+            let report = Report { skipped: vec![(op.clone(), skip)], ..Report::default() };
+            let mut now = 0;
+            for wait in [60_000, 120_000, 240_000, 300_000, 300_000] {
+                let r = store.write(|o| record(o, &report, now)).unwrap();
+                assert_eq!(r, Recorded { waiting: 0, busy: 1, first_ms: Some(now + wait) });
+                assert_eq!(store.read(|o| o.retry_get(item(&op).unwrap())).unwrap().unwrap().error, reason);
+                assert_eq!(store.read(|o| until(o, &op, now)).unwrap(), r.first_ms);
+                assert_eq!(store.read(|o| until(o, &other, now)).unwrap(), None);
+                now += wait;
+                assert_eq!(store.read(|o| until(o, &op, now)).unwrap(), None);
+            }
+        }
     }
 
     #[test]

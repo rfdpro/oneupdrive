@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use oneup_local::observe::{Changes, Observer};
+use oneup_local::observe::{Changes, JournalPump, Observer};
 use oneup_local::{Config, Scan};
 use oneup_rules::ExcludeSet;
 use oneup_store::{LocalKind, Skip, Store};
@@ -369,11 +369,12 @@ fn saves_by_rename_go_through_while_the_observer_reads() {
 }
 
 /// An item with a new name in a folder too large to list whole is the one
-/// case read by opening it by ID; the tree still comes out right.
+/// case read by opening it by ID; the tree still comes out right. (Too
+/// large for the two changed items' shared listing as well.)
 #[test]
 fn a_new_name_in_a_large_folder_is_read_by_id() {
     let t = Tmp::new("large");
-    for i in 0..=oneup_local::observe::LIST_WHOLE_MAX {
+    for i in 0..=2 * oneup_local::observe::LIST_WHOLE_MAX {
         t.file(&format!("big/f{i:05}"), b"");
     }
     let store = scan(&t.0);
@@ -395,10 +396,11 @@ fn a_new_name_in_a_large_folder_is_read_by_id() {
 }
 
 /// A folder the store has as small but that has filled since (thousands
-/// of files at once) isn't listed whole: the listing stops past the bound,
-/// and its new items are read one by one, as in any large folder.
+/// of files at once, as a build writes them): each batch lists it once for
+/// all of its new items, rather than opening each by ID. (A listing still
+/// stops past its bound: `a_listing_stops_past_its_bound`.)
 #[test]
-fn a_folder_that_filled_since_its_scan_is_not_listed_whole() {
+fn a_folder_that_filled_since_its_scan_is_listed_once_per_batch() {
     let t = Tmp::new("filled");
     std::fs::create_dir_all(t.at("grow")).unwrap();
     let store = scan(&t.0);
@@ -418,7 +420,7 @@ fn a_folder_that_filled_since_its_scan_is_not_listed_whole() {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert_eq!(observed, expected);
-    assert_eq!(by_id, n as u64, "none found by listing the whole folder");
+    assert_eq!(by_id, 0, "all found by listing the whole folder");
 }
 
 /// A file a program keeps open for writing across a catch-up: its folder's
@@ -471,4 +473,61 @@ fn a_file_written_across_a_catch_up_is_right_after_its_writer_closes_it() {
     eprintln!("size stored while the writer had it open: {during}");
     assert_eq!(observed, expected, "as a fresh scan sees it");
     assert!(dirty, "the folder is planned again after the close");
+}
+
+/// What a pump read while the observer did nothing (a compaction, say) is
+/// applied from the pump alone, and the tree comes out as a fresh scan's.
+#[test]
+fn a_catch_up_from_a_pump_leaves_the_tree_a_fresh_scan_would() {
+    let t = Tmp::new("pumped");
+    t.file("docs/a.txt", b"a");
+    t.file("docs/b.txt", b"b");
+    let mut obs = Observer::open(scan(&t.0), Config::new(ExcludeSet::dev())).unwrap();
+    let pump = JournalPump::start(&t.0, obs.position(), 1 << 20).unwrap();
+    t.file("docs/new.txt", b"n");
+    std::fs::rename(t.at("docs/a.txt"), t.at("moved.txt")).unwrap();
+    std::fs::remove_file(t.at("docs/b.txt")).unwrap();
+    t.file("sub/deep/c.txt", b"c");
+    let expected = view(&scan(&t.0));
+    let mut observed = View::new();
+    for _ in 0..100 {
+        obs.catch_up_pumped(&pump, || true).unwrap();
+        observed = view(obs.store());
+        if observed == expected {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(observed, expected);
+    assert!(obs.position().1 > 0);
+}
+
+/// A burst of thousands of changes, read in many small reads while nothing
+/// applies them, is queued whole (the pump counts records, not reads), then
+/// applied in bounded calls until the tree is a fresh scan's.
+#[test]
+fn a_burst_is_queued_whole_while_nothing_applies_it() {
+    let t = Tmp::new("burst");
+    t.file("dir/seed.txt", b"s");
+    let mut obs = Observer::open(scan(&t.0), Config::new(ExcludeSet::dev())).unwrap();
+    let pump = JournalPump::start(&t.0, obs.position(), 1 << 20).unwrap();
+    for i in 0..3000 {
+        t.file(&format!("dir/f{i:04}.txt"), b"x");
+    }
+    let waited = std::time::Instant::now();
+    while pump.waiting() < 3000 {
+        assert!(waited.elapsed() < Duration::from_secs(30), "queued {} records", pump.waiting());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let expected = view(&scan(&t.0));
+    let mut observed = View::new();
+    for _ in 0..200 {
+        obs.catch_up_pumped(&pump, || true).unwrap();
+        observed = view(obs.store());
+        if observed == expected {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(observed, expected);
 }

@@ -481,6 +481,9 @@ impl Engine {
                 out.kept += review.withheld.len();
                 let report = self.exec.run(store, review.approved).await;
                 out.freed += report.done.len();
+                if let Some(error) = report.retry_halt {
+                    return Err(error.into());
+                }
                 for (op, _) in &report.skipped {
                     if let Op::Dehydrate { local, .. } = op {
                         let synced = store.read(|o| o.synced_by_local(local.id.0))?.map(|b| (b.size, b.local_mtime));
@@ -500,6 +503,9 @@ impl Engine {
                 let report = self.exec.run(store, review.approved).await;
                 out.discarded += report.done.len();
                 out.unsent += report.skipped.len() + report.failed.len() + report.not_run.len();
+                if let Some(error) = report.retry_halt {
+                    return Err(error.into());
+                }
                 if let Some(why) = report.halted {
                     return Err(anyhow::Error::from(Halted(why)));
                 }
@@ -702,9 +708,11 @@ pub struct Outcome {
     /// [`print_breakers`]).
     pub breakers: Vec<Breaker>,
     /// When the earliest operation the last round held may go: an upload
-    /// of a file that keeps changing ([`crate::busy`]), or one that failed
-    /// ([`crate::backoff`]). The caller runs a round then.
+    /// of a file that keeps changing ([`crate::busy`]) or one that failed
+    /// ([`crate::backoff`]). Immediate after yielding to journal replay.
     pub held_until: Option<std::time::Instant>,
+    /// The local tree was rebuilt during these rounds.
+    pub recovered_local: bool,
     /// File contents the network's profile holds back (`crate::network`).
     pub waiting: Option<crate::network::Waiting>,
 }
@@ -736,6 +744,7 @@ pub struct Engine {
     /// Files that keep changing, whose uploads wait (the agent's; none for
     /// `oneup sync`).
     busy: std::sync::OnceLock<Arc<crate::busy::Busy>>,
+    journal: std::sync::OnceLock<LocalJournal>,
     /// Failed operations wait their turn (`crate::backoff`; the agent's).
     backoff: std::sync::atomic::AtomicBool,
     /// Set while OneDrive is full: uploads wait ([`Engine::cloud_full`]).
@@ -1110,6 +1119,7 @@ impl Engine {
             offer: std::sync::Mutex::new(None),
             converting: std::sync::Mutex::new(Converting::default()),
             busy: std::sync::OnceLock::new(),
+            journal: std::sync::OnceLock::new(),
             backoff: std::sync::atomic::AtomicBool::new(false),
             full: std::sync::Mutex::new(None),
             verified: std::sync::atomic::AtomicBool::new(false),
@@ -1142,6 +1152,7 @@ impl Engine {
         store: &mut Store,
         planned: &[(Op, Line)],
         report: &Report,
+        backing_off: &[(Approved, Line)],
         keep: &[String],
         rules: &RuleSet,
     ) -> Result<()> {
@@ -1149,7 +1160,23 @@ impl Engine {
         let paths: std::collections::HashMap<&Op, &str> = planned.iter().map(|(o, l)| (o, l.path.as_str())).collect();
         let path_of = |op: &Op| paths.get(op).map(|p| (*p).to_string());
         let found = crate::databases::Found::of(report);
-        *self.db_waits.lock().unwrap_or_else(|p| p.into_inner()) = crate::databases::held_notes(report, &paths);
+        let (mut notes, mut more) = crate::databases::held_notes(report, &paths);
+        {
+            let held: std::collections::HashSet<&str> =
+                backing_off.iter().map(|(_, line)| line.path.as_str()).collect();
+            let mut waits = self.db_waits.lock().unwrap_or_else(|p| p.into_inner());
+            for note in waits.0.drain(..).filter(|note| held.contains(note.path.as_str())) {
+                if notes.iter().any(|n| n.path == note.path && n.direction == note.direction) {
+                    continue;
+                }
+                if notes.len() < crate::databases::MAX_WAITS {
+                    notes.push(note);
+                } else {
+                    more += 1;
+                }
+            }
+            *waits = (notes, more);
+        }
         let mut new = Vec::new();
         {
             let mut live = self.db_live.lock().unwrap_or_else(|p| p.into_inner());
@@ -1202,6 +1229,31 @@ impl Engine {
     /// Holds the uploads of the files `busy` says keep changing.
     pub fn hold_busy(&self, busy: Arc<crate::busy::Busy>) {
         let _ = self.busy.set(busy);
+    }
+
+    pub fn use_journal(
+        &self,
+        backlog: Arc<oneup_local::observe::JournalPump>,
+        deletes: Arc<oneup_local::observe::SeenDeletes>,
+    ) {
+        let _ = self.journal.set(LocalJournal { backlog, deletes });
+    }
+
+    pub fn journal_needs_replay(&self) -> bool {
+        self.journal.get().is_some_and(|j| j.backlog.needs_replay())
+    }
+
+    /// Replays local changes on a journal wake while the agent is idle.
+    pub async fn observe_local(&self, store: Store) -> Result<Store> {
+        Ok(self.observe_round(store, &self.pruning()).await?.0)
+    }
+
+    async fn observe_round(&self, store: Store, rules: &ExcludeSet) -> Result<(Store, bool)> {
+        let journal = self.journal.get();
+        let deletes = journal.map_or_else(Arc::default, |j| Arc::clone(&j.deletes));
+        let plaintext =
+            self.exec.local().on_demand() && store.read(|o| o.meta_get(crate::vaultpair::KEY_ROOT))?.is_none();
+        observe_with(store, rules, deletes, journal.map(|j| Arc::clone(&j.backlog)), plaintext).await
     }
 
     /// Until when `op` waits because its file keeps changing, if it does.
@@ -1520,8 +1572,10 @@ impl Engine {
                     // file's contents through (`crate::network`), asked again
                     // before each: a change of network applies from the next.
                     let c = controls();
-                    let paused =
-                        c.pause_local || c.net.transfer != crate::network::Transfer::Everything || c.net.offline;
+                    let paused = c.pause_local
+                        || c.net.transfer != crate::network::Transfer::Everything
+                        || c.net.offline
+                        || self.journal_needs_replay();
                     pin_may(&c.net, paused, &allowed, size, || {
                         let free = crate::pinrules::free_space(&root_path);
                         let mut l = limit.lock().unwrap_or_else(|p| p.into_inner());
@@ -1601,6 +1655,9 @@ impl Engine {
         let planned: Vec<(Op, Line)> =
             store.read(|o| Ok(review.approved.iter().map(|a| (a.op().clone(), describe_approved(o, a))).collect()))?;
         let report = self.exec.run(&mut store, review.approved).await;
+        if let Some(error) = report.retry_halt {
+            return Err(error.into());
+        }
         let log = print_round(1, &planned, &report);
         log_activity(&mut store, log)?;
         if let Some(why) = report.halted {
@@ -1655,6 +1712,9 @@ impl Engine {
                     if let Op::Dehydrate { local, .. } = op {
                         out.keep(store, local.id.0)?;
                     }
+                }
+                if let Some(error) = report.retry_halt {
+                    return Err(error.into());
                 }
                 if let Some(why) = report.halted {
                     return Err(anyhow::Error::from(Halted(why)));
@@ -1817,6 +1877,9 @@ impl Engine {
         let planned: Vec<(Op, Line)> =
             store.read(|o| Ok(review.approved.iter().map(|a| (a.op().clone(), describe_approved(o, a))).collect()))?;
         let report = self.exec.run(&mut store, review.approved).await;
+        if let Some(error) = report.retry_halt {
+            return Err(error.into());
+        }
         let log = print_round(1, &planned, &report);
         log_activity(&mut store, log)?;
         if let Some(why) = &report.halted {
@@ -1957,6 +2020,7 @@ impl Engine {
             overflow: None,
             breakers: Vec::new(),
             held_until: None,
+            recovered_local: false,
             waiting: None,
         };
         let mut scope = first;
@@ -1985,7 +2049,9 @@ impl Engine {
             self.graph.upload.set(cap(up));
             self.graph.download.set(cap(down));
             let pruning = self.update_pruning(&store)?;
-            store = observe(store, &pruning).await?;
+            let (observed, recovered) = self.observe_round(store, &pruning).await?;
+            store = observed;
+            out.recovered_local |= recovered;
             if !controls.net.offline {
                 store = self.remote(store, &pruning).await?;
             }
@@ -2372,11 +2438,11 @@ impl Engine {
                 })
                 .unzip();
             let listed_ops = std::mem::take(&mut review.listed);
+            let reservation = reserved(*executed, &approved, &suspicious);
             if let Some(keep) = keep {
                 // Counted before anything runs: a crash mid-round must not
                 // forget what it may have done.
-                keep(&mut store, reserved(*executed, &approved, &suspicious))
-                    .context("can't record the safety window, so nothing was changed")?;
+                keep(&mut store, reservation).context("can't record the safety window, so nothing was changed")?;
             }
             let bytes_total = store.read(|o| transfer_bytes(o, &approved, on_demand))?;
             let (approvals, decisions) = (controls.answers.approvals(), controls.answers.decisions());
@@ -2415,73 +2481,90 @@ impl Engine {
             let planned = [planned, follower.taken.into_inner().unwrap_or_else(|p| p.into_inner())].concat();
             // Paused meanwhile: what didn't run is planned again from the
             // marks, which stay, as for work the gate put off.
-            let deferred = deferred || !report.not_run.is_empty();
+            let deferred = deferred || report.yielded || !report.not_run.is_empty();
             // Counted before anything below can fail: what ran must reach
             // the caller's safety window even if this call ends in an error.
-            for op in &report.done {
-                executed.add_op(op, &suspicious);
+            if report.halted.is_some() {
+                // An effect may have succeeded before its result could be
+                // recorded. Carry the saved reservation across the retry.
+                *executed = reservation;
+            } else {
+                for op in &report.done {
+                    executed.add_op(op, &suspicious);
+                }
             }
-            // Approved changes that ran are done with; those that wait stay.
             self.stops_lock().round_ended(listed_ops, &report.done);
-            crate::resolve::ran(&mut store, &chosen.ops, &report)?;
-            if let Some(r) = &removal {
-                let log = crate::duplicates::ran(&mut store, r, &report)?;
-                log_activity(&mut store, log)?;
-            }
+            // Some operations may have finished before the halt. Record
+            // those results if the store is available again.
+            let recorded = (|| -> Result<()> {
+                crate::resolve::ran(&mut store, &chosen.ops, &report)?;
+                if let Some(r) = &removal {
+                    let log = crate::duplicates::ran(&mut store, r, &report)?;
+                    log_activity(&mut store, log)?;
+                }
 
-            crate::conflicts::ran(&mut store, &conflicts, &report)?;
-            crate::restores::ran(&mut store, &restores, &report)?;
-            // However busy the folder, the history keeps to its limits.
-            crate::rewind::keep_history(&mut store, now_ms(), false)?;
-            if let (Some(j), Some(s)) = (rewinding.as_mut(), steps.as_ref()) {
-                let finished = store.write(|o| Ok(crate::rewind::ran(o, j, s, &report, &ats, now_ms())))??;
-                if finished {
-                    // Its follow-ups here stay approved until they ran, or
-                    // the rounds settle.
+                crate::conflicts::ran(&mut store, &conflicts, &report)?;
+                crate::restores::ran(&mut store, &restores, &report)?;
+                // However busy the folder, the history keeps to its limits.
+                crate::rewind::keep_history(&mut store, now_ms(), false)?;
+                if let (Some(j), Some(s)) = (rewinding.as_mut(), steps.as_ref()) {
+                    let finished = store.write(|o| Ok(crate::rewind::ran(o, j, s, &report, &ats, now_ms())))??;
+                    if finished {
+                        // Its follow-ups here stay approved until they ran, or
+                        // the rounds settle.
+                        let mut rw = self.rewound.lock().unwrap_or_else(|p| p.into_inner());
+                        rw.extend(j.approval.iter().flat_map(|a| a.follows.iter().map(|k| ItemKey(*k))));
+                    }
+                }
+                {
                     let mut rw = self.rewound.lock().unwrap_or_else(|p| p.into_inner());
-                    rw.extend(j.approval.iter().flat_map(|a| a.follows.iter().map(|k| ItemKey(*k))));
+                    if !rw.is_empty() {
+                        let ran = oneup_gate::follow_keys_done(&report.done, &ats);
+                        rw.retain(|k| !ran.contains(k));
+                    }
                 }
-            }
-            {
-                let mut rw = self.rewound.lock().unwrap_or_else(|p| p.into_inner());
-                if !rw.is_empty() {
-                    let ran = oneup_gate::follow_keys_done(&report.done, &ats);
-                    rw.retain(|k| !ran.contains(k));
+                let mut log = print_round(n, &planned, &report);
+                self.note_databases(&mut store, &planned, &report, &failing, &db_settings.keep_syncing, &user_rules)?;
+                for name in &report.kept_later {
+                    let detail = format!("an edit made in OneDrive that an earlier upload went over, kept as {name}");
+                    println!("  {detail}");
+                    log.push(notice(ActivityOutcome::Done, "keep", detail));
                 }
-            }
-            let mut log = print_round(n, &planned, &report);
-            self.note_databases(&mut store, &planned, &report, &db_settings.keep_syncing, &user_rules)?;
-            for name in &report.kept_later {
-                let detail = format!("an edit made in OneDrive that an earlier upload went over, kept as {name}");
-                println!("  {detail}");
-                log.push(notice(ActivityOutcome::Done, "keep", detail));
-            }
-            for name in &report.rescues_given_up {
-                let detail = format!(
-                    "{name}: an upload may have gone over an edit made in OneDrive, which its version history \
-                     doesn't show; look there"
-                );
-                println!("  {detail}");
-                log.push(notice(ActivityOutcome::Failed, "keep", detail));
-            }
-            if !report.not_run.is_empty() {
-                let detail = format!("{} operations wait until sync resumes", report.not_run.len());
-                println!("  {detail}");
-                log.push(notice(ActivityOutcome::Waiting, "paused", detail));
-            }
-            if let Some(why) = &report.halted {
-                log.push(notice(ActivityOutcome::Failed, "stopped", why.clone()));
-            }
-            if let Some(feed) = self.events.get() {
-                feed.push(crate::events::from_activity(&log));
-            }
-            // A database that fails can't take the log either; the halt
-            // below still reports it.
-            let logged = log_activity(&mut store, log);
+                for name in &report.rescues_given_up {
+                    let detail = format!(
+                        "{name}: an upload may have gone over an edit made in OneDrive, which its version history \
+                         doesn't show; look there"
+                    );
+                    println!("  {detail}");
+                    log.push(notice(ActivityOutcome::Failed, "keep", detail));
+                }
+                if !report.not_run.is_empty() {
+                    let detail = format!("{} operations wait until sync resumes", report.not_run.len());
+                    println!("  {detail}");
+                    log.push(notice(ActivityOutcome::Waiting, "paused", detail));
+                }
+                if report.yielded {
+                    log.push(notice(ActivityOutcome::Waiting, "journal", "Sync paused to apply local changes".into()));
+                }
+                if let Some(why) = &report.halted {
+                    let action = if report.retry_halt.is_some() { "retry" } else { "stopped" };
+                    log.push(notice(ActivityOutcome::Failed, action, why.clone()));
+                }
+                if let Some(feed) = self.events.get() {
+                    feed.push(crate::events::from_activity(&log));
+                }
+                log_activity(&mut store, log)
+            })();
             if let Some(why) = report.halted {
-                return Err(Halted(why).into());
+                if let Err(e) = recorded {
+                    tracing::debug!(error = %e, "couldn't record the stopped round");
+                }
+                return Err(match report.retry_halt {
+                    Some(error) => error.into(),
+                    None => Halted(why).into(),
+                });
             }
-            logged?;
+            recorded?;
             if let Some(keep) = keep {
                 keep(&mut store, *executed).context("can't record the safety window")?;
             }
@@ -2498,7 +2581,7 @@ impl Engine {
                 self.found_full(&mut store).await?;
             }
             out.totals.add(&report);
-            let (_, mut end) = settle(&report, failures.waiting, &mut changed_rounds);
+            let (_, mut end) = settle(&report, failures.waiting, failures.busy, &mut changed_rounds);
             if recycled > 0 && matches!(end, Some(End::Settled)) {
                 end = None; // another round, to carry the deletions out
             }
@@ -2522,6 +2605,12 @@ impl Engine {
                     }
                     Ok(())
                 })?;
+            }
+            if report.yielded {
+                let (observed, recovered) = self.observe_round(store, &pruning).await?;
+                out.recovered_local |= recovered;
+                out.held_until = Some(std::time::Instant::now());
+                return Ok((observed, out));
             }
             // User files go first. A pause or network change may have
             // arrived during their transfers, so ask for the controls again.
@@ -2688,7 +2777,9 @@ impl Engine {
         let paused = live.map(crate::control::LivePause::round_check);
         let may_run = |op: &Op| paused.as_ref().is_none_or(|p| p(op));
         let follow = |o: &Ops<'_>, made: &[oneup_sync::Sid], room: usize| follower.follow(o, made, room);
-        let run = self.exec.run_following(store, approved, &count, &may_run, &follow, oneup_exec::FOLLOW_MAX);
+        let may_start = || !self.journal_needs_replay();
+        let run =
+            self.exec.run_prioritized(store, approved, &count, &may_run, &follow, oneup_exec::FOLLOW_MAX, &may_start);
         tokio::pin!(run);
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -3213,28 +3304,48 @@ pub(crate) async fn mirror_with(graph: &Arc<Graph>, store: Store, rules: &Exclud
 /// nothing in the synced folder changed: the agent calls it on every
 /// journal wake to see whether anything needs a round).
 pub async fn observe(store: Store, rules: &ExcludeSet) -> Result<Store> {
-    observe_with(store, rules, oneup_local::observe::seen_deletes()).await
+    let plaintext = observe_plaintext_placeholders(&store)?;
+    Ok(observe_with(store, rules, Arc::default(), None, plaintext).await?.0)
+}
+
+pub fn observe_plaintext_placeholders(store: &Store) -> Result<bool> {
+    let root =
+        store.read(|o| if o.meta_get(crate::vaultpair::KEY_ROOT)?.is_some() { Ok(None) } else { o.local_root() })?;
+    Ok(root.is_some_and(|r| {
+        oneup_cfapi::provider::registration(Path::new(&r.path))
+            .is_some_and(|(provider, _)| provider == oneup_cfapi::PROVIDER_NAME)
+    }))
+}
+
+struct LocalJournal {
+    backlog: Arc<oneup_local::observe::JournalPump>,
+    deletes: Arc<oneup_local::observe::SeenDeletes>,
 }
 
 /// [`observe`], with the delete records read ahead in `seen`.
 async fn observe_with(
     store: Store,
     rules: &ExcludeSet,
-    seen: &'static oneup_local::observe::SeenDeletes,
-) -> Result<Store> {
+    seen: Arc<oneup_local::observe::SeenDeletes>,
+    journal: Option<Arc<oneup_local::observe::JournalPump>>,
+    check_plaintext_writes: bool,
+) -> Result<(Store, bool)> {
     use oneup_local::observe::{Error, Observer, Rescan};
-    let cfg = oneup_local::Config::new(rules.clone());
-    tokio::task::spawn_blocking(move || -> Result<Store> {
+    let cfg = oneup_local::Config { check_plaintext_writes, ..oneup_local::Config::new(rules.clone()) };
+    tokio::task::spawn_blocking(move || -> Result<(Store, bool)> {
         let mut store = store;
         // A crash or update can interrupt the first scan or a rescan.
         // Finish its durable queue before opening the journal observer,
         // which requires a finished scan and otherwise stops the agent.
-        if store.read(|o| Ok(o.local_root()?.is_some_and(|r| r.finished_at_ms.is_none())))? {
-            return rescan(store, cfg, Rescan::ScanUnfinished, seen);
+        let root = store.read(|o| o.local_root())?;
+        if root.as_ref().is_some_and(|r| r.finished_at_ms.is_none()) {
+            return Ok((rescan(store, cfg, Rescan::ScanUnfinished, &seen)?, true));
         }
         // Changed listing rules: adjust the stored tree instead of rescanning.
         let rules = cfg.rules.clone();
-        if let Some(r) = store.write(|o| oneup_local::observe::reapply_rules(o, &rules))? {
+        if root.is_some_and(|r| r.rules != rules.fingerprint())
+            && let Some(r) = store.write(|o| oneup_local::observe::reapply_rules(o, &rules))?
+        {
             let detail = format!(
                 "folders skipped while listing changed: {} now skipped, {} to be looked through",
                 r.excluded, r.included
@@ -3243,10 +3354,14 @@ async fn observe_with(
             log_activity(&mut store, vec![notice(ActivityOutcome::Note, "rules", detail)])?;
         }
         let mut obs = Observer::open(store, cfg.clone())?;
-        match obs.catch_up() {
-            Ok(_) => Ok(caught_up(obs, seen)),
+        let caught = match journal.as_deref() {
+            Some(journal) => obs.catch_up_live(journal),
+            None => obs.catch_up().map(drop),
+        };
+        match caught {
+            Ok(()) => caught_up(obs, &seen),
             Err(Error::NeedsRescan(why @ (Rescan::JournalWrapped | Rescan::JournalReplaced))) => {
-                rescan(obs.into_store(), cfg, why, seen)
+                Ok((rescan(obs.into_store(), cfg, why, &seen)?, true))
             }
             Err(e) => Err(e.into()),
         }
@@ -3256,10 +3371,18 @@ async fn observe_with(
 
 /// The store of an observer that caught up, forgetting the delete records
 /// the watcher read ahead that it has now read itself.
-fn caught_up(obs: oneup_local::observe::Observer, seen: &oneup_local::observe::SeenDeletes) -> Store {
+fn caught_up(obs: oneup_local::observe::Observer, seen: &oneup_local::observe::SeenDeletes) -> Result<(Store, bool)> {
     let (journal_id, cursor) = obs.position();
+    let mut store = obs.into_store();
+    let recovered = store.read(|o| o.local_recovery_pending())?;
+    if recovered {
+        let deleted = oneup_local::observe::note_seen_deletes(&mut store, seen)?;
+        let detail = format!("folder scan recovered; deletions found in the journal: {deleted}");
+        log_activity(&mut store, vec![notice(ActivityOutcome::Note, "rescan", detail)])?;
+        store.write(|o| o.local_recovery_finish())?;
+    }
     seen.trim(journal_id, cursor);
-    obs.into_store()
+    Ok((store, recovered))
 }
 
 /// The change journal lost track of the synced folder: expected after the
@@ -3271,47 +3394,62 @@ fn caught_up(obs: oneup_local::observe::Observer, seen: &oneup_local::observe::S
 /// rescanned; anything else stops sync, as before.
 fn rescan(
     store: Store,
-    cfg: oneup_local::Config,
+    mut cfg: oneup_local::Config,
     why: oneup_local::observe::Rescan,
     seen: &oneup_local::observe::SeenDeletes,
 ) -> Result<Store> {
     let root = store.read(|o| o.local_root())?.context("no local scan")?;
     println!("Updating the folder scan ({why}) …");
     tracing::info!(%why, "rescanning the synced folder");
-    let mut scan = match oneup_local::Scan::open_existing(store, Path::new(&root.path), cfg.clone()) {
-        Err(oneup_local::scan::Error::RootChanged) => bail!(Halted("the synced folder was replaced".into())),
+    let started = std::time::Instant::now();
+    cfg.list_budget = Some(std::time::Duration::from_secs(10));
+    let (mut scan, pump) = match oneup_local::Scan::open_recovery(store, Path::new(&root.path), cfg.clone()) {
+        Err(
+            oneup_local::scan::Error::RootChanged
+            | oneup_local::scan::Error::NotAFolder(_)
+            | oneup_local::scan::Error::RootIsLink(_),
+        ) => bail!(Halted("the synced folder was replaced".into())),
+        Err(oneup_local::scan::Error::Journal(e)) => return Err(recovery_error(*e)),
         other => other?,
     };
-    let summary = scan.run()?;
-    if !summary.finished {
-        bail!("the rescan was interrupted");
+    let pump = pump.context("the rescan has no change journal")?;
+    loop {
+        scan.follow_pumped(&pump, || true).map_err(recovery_error)?;
+        if !scan.step()? {
+            break;
+        }
     }
-    let mut store = scan.into_store();
+    let mut obs = oneup_local::observe::Observer::open(scan.into_store(), cfg)?;
+    obs.finish_recovery(&pump).map_err(recovery_error)?;
+    let (journal, cursor) = obs.position();
+    let mut store = obs.into_store();
+    let stats = store.read(|o| o.local_stats())?;
     // Deletions the agent's journal watcher read before the journal wrapped
     // are evidence still (`SeenDeletes`).
     let deleted = oneup_local::observe::note_seen_deletes(&mut store, seen)?;
     let mut detail = format!(
         "{why}; looked through again: {} files and {} folders in {:.1?}",
-        summary.stats.files, summary.stats.folders, summary.elapsed
+        stats.files,
+        stats.folders,
+        started.elapsed()
     );
     if deleted > 0 {
         detail.push_str(&format!("; deletions found in the journal: {deleted}"));
     }
     println!("  {detail}");
     log_activity(&mut store, vec![notice(ActivityOutcome::Note, "rescan", detail)])?;
-    // Changes made while the scan ran are in the journal from its start.
-    let mut obs = oneup_local::observe::Observer::open(store, cfg)?;
-    match obs.catch_up() {
-        Ok(_) => Ok(caught_up(obs, seen)),
-        // Lost again while the scan ran (a busy disk): the tree is the
-        // scan's, and the next look at the journal rescans again.
-        Err(oneup_local::observe::Error::NeedsRescan(
-            why @ (oneup_local::observe::Rescan::JournalWrapped | oneup_local::observe::Rescan::JournalReplaced),
-        )) => {
-            tracing::info!(%why, "the change journal lost track again during the rescan");
-            Ok(obs.into_store())
+    store.write(|o| o.local_recovery_finish())?;
+    seen.trim(journal, cursor);
+    Ok(store)
+}
+
+fn recovery_error(error: oneup_local::observe::Error) -> anyhow::Error {
+    use oneup_local::observe::{Error, Rescan};
+    match error {
+        Error::NeedsRescan(Rescan::JournalWrapped | Rescan::JournalReplaced) => {
+            anyhow::anyhow!("The drive's change journal lost records during recovery.")
         }
-        Err(e) => Err(e.into()),
+        other => other.into(),
     }
 }
 
@@ -3781,7 +3919,7 @@ impl Touched {
 /// (`None`: another round, at once). `waiting`: of the failures, how many
 /// wait their turn (`crate::backoff`). `changed_rounds`: rounds in a row, up
 /// to this one, that did nothing but skip items changed meanwhile.
-fn settle(report: &Report, waiting: usize, changed_rounds: &mut usize) -> (bool, Option<End>) {
+fn settle(report: &Report, waiting: usize, busy: usize, changed_rounds: &mut usize) -> (bool, Option<End>) {
     // Every operation planned from the marks ran: they're used up. A
     // skipped or failed one may have nothing that would mark its folder
     // again (a file open elsewhere changes nothing), so then the marks stay
@@ -3790,12 +3928,14 @@ fn settle(report: &Report, waiting: usize, changed_rounds: &mut usize) -> (bool,
     // uploads OneDrive had no room for, are left to later rounds, which hold
     // them (the caller keeps their marks): nothing to retry now.
     let failed = report.failed.len() > waiting;
-    // Databases can stay open or retain a WAL indefinitely. Keep their
-    // marks for the next change or ordinary cloud check, without keeping
-    // the agent in its retry loop. Their consistency checks still run.
-    let clean =
-        report.skipped.iter().all(|(_, s)| waits_for_a_change(*s) || matches!(s, Skip::CloudFull | Skip::Database))
-            && !failed;
+    // A file can close or finish a transaction without a new sync mark.
+    let busy_left = report.skipped.iter().filter(|(_, s)| matches!(s, Skip::Busy | Skip::Database)).count() > busy;
+    let clean = !busy_left
+        && report
+            .skipped
+            .iter()
+            .all(|(_, s)| waits_for_a_change(*s) || matches!(s, Skip::Busy | Skip::CloudFull | Skip::Database))
+        && !failed;
     if !report.is_idle() {
         *changed_rounds = 0;
         return (clean, None);
@@ -3808,7 +3948,10 @@ fn settle(report: &Report, waiting: usize, changed_rounds: &mut usize) -> (bool,
     // that keeps coming back (a stale row a new round doesn't clear), waits
     // for the caller's retry, which backs off.
     let only_changed = !failed
-        && report.skipped.iter().all(|(_, s)| matches!(s, Skip::Changed | Skip::CloudFull) || waits_for_a_change(*s));
+        && !busy_left
+        && report.skipped.iter().all(|(_, s)| {
+            matches!(s, Skip::Changed | Skip::Busy | Skip::Database | Skip::CloudFull) || waits_for_a_change(*s)
+        });
     if only_changed {
         *changed_rounds += 1;
         if *changed_rounds < CHANGED_ROUNDS {
@@ -3839,7 +3982,7 @@ fn waits_for_a_change(s: Skip) -> bool {
 pub(crate) fn skip_label(s: Skip) -> &'static str {
     match s {
         Skip::Changed => "changed meanwhile; retrying",
-        Skip::Busy => "open in another program; retrying",
+        Skip::Busy => "file is busy; retrying",
         Skip::NameTaken => "name taken; retried when it changes",
         Skip::NotEmpty => "folder not empty (may hold excluded items)",
         Skip::ContentMismatch => "content didn't match; retrying",
@@ -4418,7 +4561,7 @@ mod tests {
     /// folder only.
     #[cfg(windows)]
     #[tokio::test]
-    async fn deletions_read_before_a_journal_loss_are_still_evidence() {
+    async fn a_retry_after_listing_finished_reconciles_deletions_read_before_the_gap() {
         #![allow(clippy::unwrap_used)]
         use oneup_local::observe::{SeenDeletes, remember_deletes};
         use oneup_sync::{Base, LocalId, NodeKind, ROOT, RemoteId, Seen, Trees};
@@ -4459,13 +4602,13 @@ mod tests {
         let volume = oneup_ntfs::win::Volume::open_containing(&dir).unwrap();
         let j = volume.query_journal().unwrap();
         std::fs::remove_file(dir.join("b.txt")).unwrap();
-        let seen: &'static SeenDeletes = Box::leak(Box::new(SeenDeletes::new()));
+        let seen = Arc::new(SeenDeletes::new());
         let (mut cursor, end) = (j.next_usn, volume.query_journal().unwrap().next_usn);
         let mut buf = vec![0u8; 64 * 1024];
         while cursor < end {
             let (next, records) = volume.read_journal(j.journal_id, cursor, false, &mut buf).unwrap();
             let records: Vec<_> = records.flatten().collect();
-            remember_deletes(&store, seen, j.journal_id, &records).unwrap();
+            remember_deletes(&store, &seen, j.journal_id, &records).unwrap();
             if next <= cursor {
                 break;
             }
@@ -4474,7 +4617,13 @@ mod tests {
         assert_eq!(seen.ids(j.journal_id), [b], "only the synced item's delete record is kept");
         store.write(|o| o.local_set_journal_cursor(0)).unwrap();
 
-        let store = observe_with(store, &rules, seen).await.unwrap();
+        let cfg = oneup_local::Config::new(rules.clone());
+        let (mut scan, _pump) = oneup_local::Scan::open_recovery(store, &dir, cfg).unwrap();
+        assert!(scan.run().unwrap().finished);
+        // A retry between listing the tree and reconciling its evidence.
+        let (store, recovered) = observe_with(scan.into_store(), &rules, Arc::clone(&seen), None, true).await.unwrap();
+        assert!(recovered);
+        assert!(!store.read(|o| o.local_recovery_pending()).unwrap());
         store
             .read(|o| {
                 assert_eq!(o.local(LocalId(b))?, Seen::Deleted);
@@ -4983,7 +5132,7 @@ mod tests {
     #[test]
     fn database_waits_settle_but_keep_the_item_scheduled() {
         let report = Report { skipped: vec![(Op::Forget(42), Skip::Database)], ..Report::default() };
-        assert_eq!(settle(&report, 0, &mut 0), (true, Some(End::Settled)));
+        assert_eq!(settle(&report, 0, 1, &mut 0), (true, Some(End::Settled)));
         assert_eq!(retry_marks(&report, &[]).synced, vec![42]);
     }
 
@@ -4994,25 +5143,26 @@ mod tests {
             |skips: &[Skip]| Report { skipped: skips.iter().map(|s| (op(), *s)).collect(), ..Report::default() };
         // Hard links refused, a name held by a
         // symbolic link. Up to date; their folders wait for a change.
-        assert_eq!(settle(&skipped(&[Skip::Refused, Skip::NameTaken]), 0, &mut 0), (true, Some(End::Settled)));
+        assert_eq!(settle(&skipped(&[Skip::Refused, Skip::NameTaken]), 0, 0, &mut 0), (true, Some(End::Settled)));
         // A OneDrive folder holding only excluded items: retried at once,
         // it spun through 20 rounds at a time.
-        assert_eq!(settle(&skipped(&[Skip::NotEmpty]), 0, &mut 0), (true, Some(End::Settled)));
+        assert_eq!(settle(&skipped(&[Skip::NotEmpty]), 0, 0, &mut 0), (true, Some(End::Settled)));
         // A file open elsewhere: nothing would mark it again, so retried.
-        assert_eq!(settle(&skipped(&[Skip::Refused, Skip::Busy]), 0, &mut 0), (false, Some(End::Retry)));
-        assert_eq!(settle(&skipped(&[Skip::ContentMismatch]), 0, &mut 0), (false, Some(End::Retry)));
+        assert_eq!(settle(&skipped(&[Skip::Refused, Skip::Busy]), 0, 0, &mut 0), (false, Some(End::Retry)));
+        assert_eq!(settle(&skipped(&[Skip::Refused, Skip::Busy]), 0, 1, &mut 0), (true, Some(End::Settled)));
+        assert_eq!(settle(&skipped(&[Skip::ContentMismatch]), 0, 0, &mut 0), (false, Some(End::Retry)));
         // Changed meanwhile: another round at once.
-        assert_eq!(settle(&skipped(&[Skip::Changed, Skip::Refused]), 0, &mut 0), (false, None));
+        assert_eq!(settle(&skipped(&[Skip::Changed, Skip::Refused]), 0, 0, &mut 0), (false, None));
         let failed = Report { failed: vec![(op(), "411".into())], ..skipped(&[Skip::Refused]) };
-        assert_eq!(settle(&failed, 0, &mut 0), (false, Some(End::Retry)));
+        assert_eq!(settle(&failed, 0, 0, &mut 0), (false, Some(End::Retry)));
         // Work done: another round, marks used up unless something waits.
         let busy = Report { done: vec![op()], ..skipped(&[Skip::NameTaken]) };
-        assert_eq!(settle(&busy, 0, &mut 0), (true, None));
-        assert_eq!(settle(&Report::default(), 0, &mut 0), (true, Some(End::Settled)));
+        assert_eq!(settle(&busy, 0, 0, &mut 0), (true, None));
+        assert_eq!(settle(&Report::default(), 0, 0, &mut 0), (true, Some(End::Settled)));
         // Not run (paused meanwhile): neither a failure nor a retry, which
         // would back off; the marks stay all the same (`rounds`).
         let paused = Report { not_run: vec![op()], ..Report::default() };
-        assert_eq!(settle(&paused, 0, &mut 0), (true, Some(End::Settled)));
+        assert_eq!(settle(&paused, 0, 0, &mut 0), (true, Some(End::Settled)));
     }
 
     #[test]
@@ -5090,7 +5240,7 @@ mod tests {
         let log = print_round(1, &planned, &report);
         let got: Vec<_> = log.iter().map(|e| (e.outcome, e.path.as_str(), e.detail.as_str())).collect();
         assert_eq!(got, [(ActivityOutcome::Done, "/docs/a.txt", ""), (ActivityOutcome::Failed, "/docs/a.txt", why)]);
-        assert_eq!(settle(&report, 0, &mut 0), (true, None), "not a failure to retry");
+        assert_eq!(settle(&report, 0, 0, &mut 0), (true, None), "not a failure to retry");
     }
 
     /// A failure that waits its turn (`crate::backoff`) and uploads OneDrive
@@ -5099,12 +5249,12 @@ mod tests {
     #[test]
     fn failures_that_wait_their_turn_and_full_uploads_settle_the_rounds() {
         let failed = Report { failed: vec![(Op::Forget(1), "HTTP 500".into())], ..Report::default() };
-        assert_eq!(settle(&failed, 1, &mut 0), (true, Some(End::Settled)));
-        assert_eq!(settle(&failed, 0, &mut 0), (false, Some(End::Retry)), "one that doesn't wait is retried");
+        assert_eq!(settle(&failed, 1, 0, &mut 0), (true, Some(End::Settled)));
+        assert_eq!(settle(&failed, 0, 0, &mut 0), (false, Some(End::Retry)), "one that doesn't wait is retried");
         let full = Report { skipped: vec![(Op::Forget(1), Skip::CloudFull)], ..Report::default() };
-        assert_eq!(settle(&full, 0, &mut 0), (true, Some(End::Settled)));
+        assert_eq!(settle(&full, 0, 0, &mut 0), (true, Some(End::Settled)));
         let both = Report { skipped: vec![(Op::Forget(2), Skip::Busy)], ..full };
-        assert_eq!(settle(&both, 0, &mut 0), (false, Some(End::Retry)));
+        assert_eq!(settle(&both, 0, 0, &mut 0), (false, Some(End::Retry)));
     }
 
     /// While OneDrive is full, uploads go again once it has more room, or
@@ -5165,17 +5315,17 @@ mod tests {
         let changed = Report { skipped: vec![(Op::Forget(1), Skip::Changed)], ..Report::default() };
         let mut streak = 0;
         for _ in 1..CHANGED_ROUNDS {
-            assert_eq!(settle(&changed, 0, &mut streak), (false, None), "another round at once");
+            assert_eq!(settle(&changed, 0, 0, &mut streak), (false, None), "another round at once");
         }
-        assert_eq!(settle(&changed, 0, &mut streak), (false, Some(End::Retry)));
+        assert_eq!(settle(&changed, 0, 0, &mut streak), (false, Some(End::Retry)));
         // Work done in between starts the count again.
         let mut streak = 0;
-        assert_eq!(settle(&changed, 0, &mut streak), (false, None));
+        assert_eq!(settle(&changed, 0, 0, &mut streak), (false, None));
         let busy =
             Report { done: vec![Op::Forget(2)], skipped: vec![(Op::Forget(1), Skip::Changed)], ..Report::default() };
-        assert_eq!(settle(&busy, 0, &mut streak), (false, None));
+        assert_eq!(settle(&busy, 0, 0, &mut streak), (false, None));
         for _ in 1..CHANGED_ROUNDS {
-            assert_eq!(settle(&changed, 0, &mut streak), (false, None));
+            assert_eq!(settle(&changed, 0, 0, &mut streak), (false, None));
         }
     }
 

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
+use oneup_local::observe::JournalPump;
 use oneup_local::{Config, Error, Replaced, Scan, Start};
 use oneup_rules::ExcludeSet;
 use oneup_store::{LocalKind, Skip, Store};
@@ -307,6 +308,236 @@ fn cancelled_run_stops_and_resumes() {
     let mut s = Scan::open(Store::open(&db, 1024).unwrap(), &t.path, cfg).unwrap();
     assert_eq!(s.start(), Start::Resumed);
     assert!(s.run().unwrap().finished);
+}
+
+/// Runs `command` in `dir` with cmd.exe: another program, so the change is
+/// the journal's like any user's.
+fn cmd(dir: &Path, command: &str) {
+    let status = Command::new("cmd").current_dir(dir).args(["/d", "/c", command]).status().unwrap();
+    assert!(status.success(), "{command}");
+}
+
+/// A whole drive can take longer to list than its journal keeps history.
+/// Following the journal between steps keeps the scan's bookmark current,
+/// so the observer can continue from it however long the scan took.
+#[test]
+fn a_scan_that_follows_the_journal_keeps_its_bookmark_current() {
+    let t = Tmp::new("follow");
+    wide_tree(&t);
+    let db_dir = Tmp::new("follow-db");
+    let cfg = Config { batch_dirs: 1, ..Config::new(ExcludeSet::none()) };
+    let mut s = Scan::open(Store::open(&db_dir.path.join("state.db"), 1024).unwrap(), &t.path, cfg).unwrap();
+    let start = s.root().journal.unwrap();
+    assert!(s.step().unwrap(), "the root is listed, its folders queued");
+    // Changes while the scan runs: in the listed root, and in a queued folder.
+    cmd(&t.path, "echo x> new-in-root.txt");
+    cmd(&t.path, r"ren d0\top.txt moved.txt");
+    s.follow_journal(|| true).unwrap();
+    let followed = s.root().journal.unwrap();
+    assert_eq!(followed.0, start.0);
+    assert!(followed.1 > start.1, "the bookmark moved up with the journal");
+    while s.step().unwrap() {}
+    let store = s.into_store();
+    assert_eq!(store.read(|o| o.local_root()).unwrap().unwrap().journal, Some(followed));
+    let found = names(&store);
+    assert!(found.contains("/new-in-root.txt"));
+    assert!(found.contains("/d0/moved.txt") && !found.contains("/d0/top.txt"));
+    let (reference, _) = scan(Store::open_in_memory().unwrap(), &t.path, ExcludeSet::none());
+    assert_eq!(dump(&store), dump(&reference.into_store()));
+    invariants(&store);
+}
+
+/// With a [`JournalPump`], a thread reads the journal as its records are
+/// written, while steps run: records are read before the scan asks, and the
+/// tree comes out as a fresh scan's.
+#[test]
+fn a_scan_that_pumps_the_journal_reads_it_while_steps_run() {
+    let t = Tmp::new("pump");
+    wide_tree(&t);
+    let db_dir = Tmp::new("pump-db");
+    let cfg = Config { batch_dirs: 1, ..Config::new(ExcludeSet::none()) };
+    let mut s = Scan::open(Store::open(&db_dir.path.join("state.db"), 1024).unwrap(), &t.path, cfg).unwrap();
+    let start = s.root().journal.unwrap();
+    let pump = JournalPump::start(&t.path, start, 1 << 20).unwrap();
+    s.follow_pumped(&pump, || true).unwrap();
+    assert!(s.step().unwrap(), "the root is listed, its folders queued");
+    cmd(&t.path, "echo x> new-in-root.txt");
+    cmd(&t.path, r"ren d0\top.txt moved.txt");
+    // Read by the thread, with no call from the scan.
+    let waited = std::time::Instant::now();
+    while pump.waiting() == 0 {
+        assert!(waited.elapsed() < std::time::Duration::from_secs(20), "the thread read nothing");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    s.follow_pumped(&pump, || true).unwrap();
+    let followed = s.root().journal.unwrap();
+    assert_eq!(followed.0, start.0);
+    assert!(followed.1 > start.1, "the bookmark moved up with the journal");
+    while s.step().unwrap() {
+        s.follow_pumped(&pump, || true).unwrap();
+    }
+    let store = s.into_store();
+    let found = names(&store);
+    assert!(found.contains("/new-in-root.txt"));
+    assert!(found.contains("/d0/moved.txt") && !found.contains("/d0/top.txt"));
+    let (reference, _) = scan(Store::open_in_memory().unwrap(), &t.path, ExcludeSet::none());
+    assert_eq!(dump(&store), dump(&reference.into_store()));
+    invariants(&store);
+}
+
+/// A pump started at a bookmark the journal no longer reaches says so, as
+/// an unpumped scan does.
+#[test]
+fn a_pumped_scan_whose_journal_lost_records_starts_over() {
+    let t = Tmp::new("pump-lost");
+    wide_tree(&t);
+    let (reference, _) = scan(Store::open_in_memory().unwrap(), &t.path, ExcludeSet::none());
+    let reference = dump(&reference.into_store());
+    let db_dir = Tmp::new("pump-lost-db");
+    let cfg = Config { batch_dirs: 1, ..Config::new(ExcludeSet::none()) };
+    let mut s = Scan::open(Store::open(&db_dir.path.join("state.db"), 1024).unwrap(), &t.path, cfg.clone()).unwrap();
+    assert!(s.step().unwrap());
+    let mut store = s.into_store();
+    store.write(|o| o.local_set_journal_cursor(i64::MAX)).unwrap();
+    let s = Scan::open(store, &t.path, cfg).unwrap();
+    let bookmark = s.root().journal.unwrap();
+    assert!(matches!(JournalPump::start(&t.path, bookmark, 1 << 20), Err(oneup_local::observe::Error::NeedsRescan(_))));
+    let mut s = s.restart().unwrap();
+    let pump = JournalPump::start(&t.path, s.root().journal.unwrap(), 1 << 20).unwrap();
+    s.follow_pumped(&pump, || true).unwrap();
+    while s.step().unwrap() {
+        s.follow_pumped(&pump, || true).unwrap();
+    }
+    let store = s.into_store();
+    assert_eq!(dump(&store), reference);
+    invariants(&store);
+}
+
+#[test]
+fn a_scan_whose_journal_lost_records_starts_over() {
+    let t = Tmp::new("lost");
+    wide_tree(&t);
+    let (reference, _) = scan(Store::open_in_memory().unwrap(), &t.path, ExcludeSet::none());
+    let reference = dump(&reference.into_store());
+    let db_dir = Tmp::new("lost-db");
+    let db = db_dir.path.join("state.db");
+    let cfg = Config { batch_dirs: 1, ..Config::new(ExcludeSet::none()) };
+    let mut s = Scan::open(Store::open(&db, 1024).unwrap(), &t.path, cfg.clone()).unwrap();
+    assert!(s.step().unwrap());
+    assert!(s.step().unwrap());
+    // The journal no longer reaches the bookmark: here a position past its
+    // end, as after the journal was reset.
+    let mut store = s.into_store();
+    store.write(|o| o.local_set_journal_cursor(i64::MAX)).unwrap();
+    let mut s = Scan::open(store, &t.path, cfg).unwrap();
+    assert_eq!(s.start(), Start::Resumed);
+    assert!(matches!(s.follow_journal(|| true), Err(oneup_local::observe::Error::NeedsRescan(_))));
+    let mut s = s.restart().unwrap();
+    assert_eq!(s.start(), Start::Replaced(Replaced::JournalLost));
+    s.follow_journal(|| true).unwrap();
+    assert!(s.run().unwrap().finished);
+    let store = s.into_store();
+    assert_eq!(dump(&store), reference);
+    invariants(&store);
+}
+
+#[test]
+fn recovery_restarts_a_stale_unfinished_scan_and_replays_changes_through_the_end() {
+    use oneup_local::observe::Observer;
+
+    let t = Tmp::new("recover-stale");
+    let gone = t.file("old.txt", b"old");
+    let cfg = Config { batch_dirs: 1, ..Config::new(ExcludeSet::none()) };
+    let mut scan = Scan::open(Store::open_in_memory().unwrap(), &t.path, cfg.clone()).unwrap();
+    assert!(scan.step().unwrap());
+    let mut store = scan.into_store();
+    store.write(|o| o.local_set_journal_cursor(i64::MAX)).unwrap();
+
+    let (mut scan, pump) = Scan::open_recovery(store, &t.path, cfg.clone()).unwrap();
+    let pump = pump.unwrap();
+    assert_eq!(scan.start(), Start::Replaced(Replaced::JournalLost));
+    assert!(scan.step().unwrap());
+    assert!(!scan.step().unwrap());
+    std::fs::remove_file(gone).unwrap();
+    t.file("new.txt", b"new");
+
+    let mut observer = Observer::open(scan.into_store(), cfg).unwrap();
+    observer.finish_recovery(&pump).unwrap();
+    let store = observer.into_store();
+    assert_eq!(names(&store), BTreeSet::from(["/new.txt".into()]));
+    invariants(&store);
+}
+
+#[test]
+fn a_busy_folder_stays_queued_until_it_can_be_listed() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let t = Tmp::new("busy-folder");
+    t.file("child/file.txt", b"still here");
+    let cfg = Config { batch_dirs: 1, ..Config::new(ExcludeSet::none()) };
+    let mut scan = Scan::open(Store::open_in_memory().unwrap(), &t.path, cfg).unwrap();
+    assert!(scan.step().unwrap());
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+        .open(t.path.join("child"))
+        .unwrap();
+    assert!(matches!(scan.step(), Err(Error::Io(e)) if e.is_busy()));
+    drop(held);
+    assert!(scan.run().unwrap().finished);
+    assert!(names(&scan.into_store()).contains("/child/file.txt"));
+}
+
+#[test]
+fn the_live_backlog_replays_through_a_bookmark_the_journal_no_longer_covers() {
+    use oneup_local::observe::{Error, JournalTail, Observer, Rescan};
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let t = Tmp::new("live-backlog");
+    let cfg = Config::new(ExcludeSet::none());
+    let mut scan = Scan::open(Store::open_in_memory().unwrap(), &t.path, cfg.clone()).unwrap();
+    assert!(scan.run().unwrap().finished);
+    let from = scan.root().journal.unwrap();
+    let mut store = scan.into_store();
+    let expired = (from.0, -1);
+    store.write(|o| o.local_set_journal_cursor(expired.1)).unwrap();
+    let mut observer = Observer::open(store, cfg).unwrap();
+    assert!(matches!(observer.catch_up(), Err(Error::NeedsRescan(Rescan::JournalWrapped))));
+
+    let file = t.file("made-during-round.txt", b"new");
+    let id = oneup_ntfs::win::file_id(&oneup_ntfs::win::open_path_for_attributes(&file).unwrap()).unwrap().1;
+    let mut tail = JournalTail::open(&t.path, Some(from)).unwrap();
+    let target = tail.position().1 + tail.behind().unwrap();
+    let (pump, feed) = JournalPump::live(1 << 18);
+    assert!(matches!(observer.catch_up_live(&pump), Err(Error::NeedsRescan(Rescan::JournalWrapped))));
+    // Stand in for the record stream the watcher read while the observer
+    // still had the old bookmark. The volume journal itself is untouched.
+    let mut cursor = expired;
+    let mut found = false;
+    while cursor.1 < target {
+        let mut read = tail.next(false).unwrap();
+        let next = tail.position();
+        assert!(!read.lost);
+        found |= read.records.iter().any(|r| r.file_id == id);
+        read.start = cursor;
+        feed.publish(&read);
+        assert!(next.1 > cursor.1, "the file's create record is in the journal");
+        cursor = next;
+    }
+    assert!(found);
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+        .open(&t.path)
+        .unwrap();
+    assert!(matches!(observer.catch_up_live(&pump), Err(Error::Busy)));
+    assert_eq!(observer.position(), expired, "the failed batch did not advance the cursor");
+    drop(held);
+    observer.catch_up_live(&pump).unwrap();
+    assert!(names(observer.store()).contains("/made-during-round.txt"));
+    invariants(observer.store());
 }
 
 #[test]

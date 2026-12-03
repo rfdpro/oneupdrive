@@ -327,21 +327,7 @@ enum Cmd {
     },
     /// Find files and folders in your OneDrive by name, online-only ones
     /// too, and show where each is
-    Find {
-        /// What the name contains, in any case (at least 3 characters)
-        #[arg(required = true, num_args = 1..)]
-        text: Vec<String>,
-        /// How many to list at most
-        #[arg(long, default_value_t = oneup_app::search::DEFAULT_LIMIT)]
-        limit: usize,
-        /// Also search inside files with OneDrive's search (sends the search
-        /// text to Microsoft)
-        #[arg(long)]
-        onedrive: bool,
-        /// Print the results as JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Find(find::Options),
     /// Show or change search settings (config.toml [search]); to search,
     /// use `oneup find`
     Search {
@@ -352,7 +338,21 @@ enum Cmd {
         /// Keys that open search from anywhere (e.g. Ctrl+Alt+F), or `off`
         #[arg(long, value_name = "KEYS|off")]
         hotkey: Option<String>,
+        /// Index file and folder names on fixed local drives
+        #[arg(long, value_enum)]
+        local_drives: Option<Toggle>,
+        /// Index file and folder names on mapped network shares
+        #[arg(long, value_enum)]
+        network_shares: Option<Toggle>,
+        /// Pause or resume drive and network share indexing
+        #[arg(long, value_enum)]
+        pause_index: Option<Toggle>,
+        /// Compact the local drive indexes (rewrites them without free space)
+        #[arg(long)]
+        compact_index: bool,
     },
+    #[command(hide = true)]
+    DriveIndexWorker,
     /// List files with the same content, most space saved first; or remove
     /// the copies you choose
     Duplicates {
@@ -719,7 +719,7 @@ enum Cmd {
         #[arg(long)]
         check: bool,
         /// The tray's automatic download, in a process of its own so a
-        /// change of network can stop it: look and download, nothing else
+        /// change of network can stop it. Reports the verified release.
         #[arg(long, hide = true)]
         fetch: bool,
     },
@@ -1687,9 +1687,9 @@ fn updates_cmd(dir: &Path, auto: Option<bool>, channel: Option<&str>, check: boo
                     "Version {} is downloaded and checked. {}",
                     r.version,
                     if told {
-                        "The OneUpDrive icon installs it."
+                        "The OneUpDrive icon installs it.".to_string()
                     } else {
-                        "Install it from the OneUpDrive icon's menu."
+                        oneup_app::t!("Start OneUpDrive and check again to install it.")
                     }
                 );
             }
@@ -2309,12 +2309,17 @@ async fn run() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Find { text, limit, onedrive, json } => {
-            find::run(&data_dir(&cli)?, cli.client_id.as_deref(), &text.join(" "), *limit, *onedrive, *json).await
-        }
-        Cmd::Search { onedrive, hotkey } => {
-            find::settings(&data_dir(&cli)?, onedrive.map(Toggle::on), hotkey.as_deref())
-        }
+        Cmd::Find(args) => find::run(&data_dir(&cli)?, cli.client_id.as_deref(), args).await,
+        Cmd::Search { onedrive, hotkey, local_drives, network_shares, pause_index, compact_index } => find::settings(
+            &data_dir(&cli)?,
+            onedrive.map(Toggle::on),
+            hotkey.as_deref(),
+            local_drives.map(Toggle::on),
+            network_shares.map(Toggle::on),
+            pause_index.map(Toggle::on),
+            *compact_index,
+        ),
+        Cmd::DriveIndexWorker => oneup_app::search::drives::worker(&data_dir(&cli)?),
         Cmd::Duplicates { cmd, json, count, after, hash_local, max_files } => {
             let dir = data_dir(&cli)?;
             let store = open_store(&cli, MemoryProfile::Balanced)?;
@@ -2709,10 +2714,7 @@ async fn run() -> Result<()> {
                 }
             }
         }
-        Cmd::Updates { fetch: true, .. } => {
-            let Some(um) = oneup_app::updates::manager(&data_dir(&cli)?)? else { return Ok(()) };
-            oneup_app::updates::check(um).map(drop)
-        }
+        Cmd::Updates { fetch: true, .. } => oneup_app::updates::fetch(&data_dir(&cli)?, std::io::stdout().lock()),
         Cmd::Updates { auto, channel, check, fetch: false } => {
             updates_cmd(&data_dir(&cli)?, auto.map(Toggle::on), channel.as_deref(), *check)
         }
@@ -3613,6 +3615,7 @@ async fn scan(cli: &Cli, args: &ScanArgs) -> Result<()> {
                 Replaced::ManagerChanged => {
                     "another sync app started or stopped managing the folder since; starting over"
                 }
+                Replaced::JournalLost => "the drive's change journal lost changes during the scan; starting over",
             };
             println!("Scanning {} (read-only; {why})…", scan.root().path);
         }
@@ -3717,7 +3720,9 @@ async fn observe(cli: &Cli, profile: MemoryProfile) -> Result<()> {
     let started = Instant::now();
     // Blocking file-system and SQLite work: keep it off the async runtime.
     let ch = tokio::task::spawn_blocking(move || -> Result<_> {
-        let mut obs = oneup_local::observe::Observer::open(store, oneup_local::Config::new(preset.rules()))?;
+        let check_plaintext_writes = oneup_app::sync::observe_plaintext_placeholders(&store)?;
+        let cfg = oneup_local::Config { check_plaintext_writes, ..oneup_local::Config::new(preset.rules()) };
+        let mut obs = oneup_local::observe::Observer::open(store, cfg)?;
         Ok(obs.catch_up()?)
     })
     .await

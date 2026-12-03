@@ -14,6 +14,9 @@ pub type Sid = u64;
 /// The Synced tree's root, linking the local sync folder and the drive root.
 pub const ROOT: Sid = 0;
 
+/// The local version's last-write time still needs to be verified.
+pub const STAMP_UNKNOWN: i64 = 0;
+
 /// A local NTFS/ReFS file ID (always 128-bit; see AGENTS.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LocalId(pub u128);
@@ -46,7 +49,7 @@ pub struct Base {
     pub local: Option<LocalId>,
     /// The local last-write time (FILETIME) when this row was agreed. A
     /// different value later means "changed locally" unless a hash proves
-    /// otherwise.
+    /// otherwise. [`STAMP_UNKNOWN`] requires a fresh content check.
     pub local_mtime: i64,
     /// The cloud item this row is linked to; `None` once detached.
     pub remote: Option<RemoteId>,

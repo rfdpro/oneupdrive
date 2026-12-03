@@ -424,10 +424,57 @@ impl LocalFs {
     /// placeholder in sync with `identity`, if it's still exactly what was
     /// uploaded. Best effort for the caller: if it changed meanwhile, the
     /// next round uploads again.
-    pub fn mark_uploaded(&self, pre: &LocalPre, v: &Version) -> Result<DirEntry> {
-        let (h, _entry, path) = self.open_ours(pre)?;
+    pub fn mark_uploaded(&self, pre: &LocalPre, v: &Version) -> Result<()> {
+        let (h, _, path) = self.open_ours(pre)?;
+        if self.content_key().is_none()
+            && let Some((size, _)) = pre.stamp
+            && (size != v.identity.size || self.hash_present(&h, size)? != v.identity.hash)
+        {
+            return Err(Error::Changed);
+        }
+        self.mark_open_upload(pre, v, h, &path)
+    }
+
+    /// Checks the current bytes after an upload released its read handle.
+    /// Bytes and the Cloud Files update must be checked on the same handle.
+    /// A save can keep both the write time and the change time.
+    pub fn recheck_uploaded(&self, a: &Approved, v: &Version) -> Result<Done> {
+        let Op::Hash(pre) = a.op() else { return Err(Error::WrongOp) };
+        let (size, mtime) = pre.stamp.ok_or(Error::WrongOp)?;
+        let (h, _, path) = self.open_ours(pre)?;
+        if let Some(hash) = self.identity_hash(&h, size).filter(|_| self.is_dehydrated(&h)) {
+            return Ok(Done::Hashed { hash, size, mtime });
+        }
+        let hash = self.hash_present(&h, size)?;
+        if size == v.identity.size
+            && hash == v.identity.hash
+            && let Err(error) = self.mark_open_upload(pre, v, h, &path)
+        {
+            match error {
+                Error::Busy | Error::Changed => return Err(error),
+                _ => tracing::debug!(%error, "a rechecked upload wasn't marked in sync"),
+            }
+        }
+        Ok(Done::Hashed { hash, size, mtime })
+    }
+
+    fn hash_present(&self, h: &win::Handle, size: i64) -> Result<Hash> {
+        if !self.readable_here(h, size) {
+            return Err(Error::NotOrdinary);
+        }
+        let got = oneup_hash::hash_reader(&*h.as_file(), &mut vec![0u8; 1 << 20])?;
+        if i64::try_from(got.len()).ok() != Some(size) {
+            return Err(Error::Changed);
+        }
+        Ok(got.finalize())
+    }
+
+    fn mark_open_upload(&self, pre: &LocalPre, v: &Version, h: win::Handle, path: &std::path::Path) -> Result<()> {
         let identity = v.identity.encode();
         let info = provider::info(&h.as_file()).map_err(placeholder_error)?;
+        if info.as_ref().is_some_and(|i| i.in_sync && i.modified == 0 && i.identity == identity) {
+            return Ok(());
+        }
         oneup_cfapi::ours::note(pre.id.0);
         let x = Exclusive::from_file(h.into_file());
         if let Some(i) = info {
@@ -438,14 +485,12 @@ impl LocalFs {
             } else {
                 x.mark_in_sync(&identity).map_err(placeholder_error)?;
             }
-        } else if self.in_placeholder_folder(&path)? {
+        } else if self.in_placeholder_folder(path)? {
             x.convert(&identity).map_err(placeholder_error)?;
         }
         // Otherwise it stays ordinary until its folder is a placeholder
         // (`convert_folder`, then the leftovers pass).
-        drop(x);
-        let h = win::open_path_for_placeholder(&path, pre.stamp.is_none())?;
-        win::stat_handle(&h, FileId(pre.id.0))?.ok_or(Error::Changed)
+        Ok(())
     }
 
     /// After a move that gave the cloud item a new ID (a vault entry
@@ -461,7 +506,7 @@ impl LocalFs {
                 provider::update_dehydrated(&h.as_file(), &v.identity.encode(), v.identity.size, v.modified)
                     .map_err(placeholder_error)
             }
-            None => self.mark_uploaded(pre, v).map(|_| ()),
+            None => self.mark_uploaded(pre, v),
         }
     }
 
@@ -780,6 +825,12 @@ impl LocalFs {
         if !self.in_placeholder_folder(&path)? {
             return Err(Error::FolderNotPlaceholder);
         }
+        if self.content_key().is_none()
+            && let Some((size, _)) = pre.stamp
+            && (size != v.identity.size || self.hash_present(&h, size)? != v.identity.hash)
+        {
+            return Err(Error::Changed);
+        }
         Exclusive::from_file(h.into_file()).convert(&v.identity.encode()).map_err(placeholder_error)
     }
 
@@ -868,7 +919,8 @@ fn looks_like_placeholder(attributes: u32, reparse_tag: u32) -> bool {
 
 fn placeholder_error(e: provider::Error) -> Error {
     match e {
-        provider::Error::Io(io) => Error::Io(io),
+        provider::Error::Io(io) => io.into(),
+        provider::Error::Win { ref source, .. } if win::windows_error_is_busy(source) => Error::Busy,
         provider::Error::NotPlaceholder => Error::NotOrdinary,
         // Hydrated, or Windows refused (e.g. VERIFY_IN_SYNC after an edit):
         // nothing was changed; plan again.

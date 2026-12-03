@@ -934,7 +934,8 @@ impl Graph {
 
     /// Revalidate ancestry for actions based on a previous sync round.
     pub async fn require_organizational_scope(&self, id: &str) -> Result<()> {
-        if self.holds_scoped_removals() && self.item(id).await?.is_none() {
+        // Keep ancestry's Graph future out of the executor's upload and metadata futures.
+        if self.holds_scoped_removals() && Box::pin(self.item(id)).await?.is_none() {
             return Err(Error::Status {
                 status: 412,
                 what: "verifying the selected organizational folder".into(),

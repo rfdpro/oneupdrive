@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 /// otherwise returns at once. The first thing the tray program does.
 pub fn hooks() {
     velopack::VelopackApp::build()
+        // The tray verifies the package and stops the agents before applying it.
+        .set_auto_apply_on_startup(false)
         .on_after_install_fast_callback(|_| installed())
         .on_after_update_fast_callback(|_| installed())
         .on_before_uninstall_fast_callback(|_| uninstalling())
@@ -470,13 +472,14 @@ fn uninstalling() {
 /// Asks every agent to stop, and waits (up to `limit`) until they have.
 pub async fn stop_agents(dirs: &[PathBuf], limit: Duration) {
     for d in dirs {
+        crate::search::drives::request_stop(d);
         if let Ok(mut c) = oneup_ipc::connect(d).await {
             let _ = c.call(&oneup_ipc::Call::Stop).await;
         }
     }
     let until = Instant::now() + limit;
     for d in dirs {
-        while Instant::now() < until && oneup_ipc::connect(d).await.is_ok() {
+        while Instant::now() < until && (oneup_ipc::connect(d).await.is_ok() || crate::search::drives::running(d)) {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
     }
