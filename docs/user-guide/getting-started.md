@@ -41,7 +41,13 @@ Command line: `oneup shortcuts` lists, `--fix` updates, `--undo` restores. `--fr
 ## Updates
 Installing puts `oneup` on your `PATH`. Open a new terminal to use it.
 
-**Updates install themselves, on a signed installation.** (A copy you built yourself isn't signed: it doesn't install updates by itself, and you install each new version yourself.) About once a day OneUpDrive looks for a new release (not on a metered network, one with a data budget, or while working offline: see [Slow and metered connections](slow-and-metered-networks.md)), downloads it in the background and checks that it's signed by the same publisher as the copy you have; anything else is thrown away. It installs the update when nothing is syncing (pausing syncing around it) and tells you; **Install update…** in the icon's menu does it straight away. In the settings window, **General** has **Check now**, **Install updates automatically** (turn it off and an update found is installed only when you choose **Install update…**) and **Get previews**. **Get previews** starts on if you used the preview installer. With it on, you get both previews and stable releases; with it off, stable releases only. If you never changed it, a preview copy turns it off when it moves to a stable release. From the command line: `oneup updates` shows the choice, `--auto on|off` and `--channel stable|preview` change it, and `--check` looks now.
+On a signed installation, OneUpDrive checks for updates shortly after starting and about once a day after that. If a check fails or your network settings block it, OneUpDrive retries after 30 minutes. Automatic checks wait while you're working offline or using a metered connection or one with a data budget. **Check now** can download an update on those connections. See [Slow and metered connections](slow-and-metered-networks.md).
+
+OneUpDrive verifies that the update is signed by the same publisher as your installed copy. It installs the update when sync is idle and your vaults are locked. To install a ready update now, choose **Install update…** from the OneUpDrive icon's menu. If you built OneUpDrive yourself, install each new version yourself.
+
+In **Settings > General > Updates**, use **Check now** to look for a release. Turn off **Install updates automatically** to check and install on demand. Turn on **Get previews** to receive preview and stable releases. If you leave **Get previews** at its default, it follows the installed release channel.
+
+From the command line, `oneup updates` shows your settings. Use `--auto on|off` or `--channel stable|preview` to change them. Use `--check` to look for a release now.
 
 ## Uninstalling
 Windows Settings → Apps → OneUpDrive → Uninstall. Syncing stops first, for every account. Files that were only online leave your PC (they're still in OneDrive); every file that was on your PC stays, and so do your settings, in case you install it again.
