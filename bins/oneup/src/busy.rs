@@ -14,7 +14,7 @@
 //! volume ([`Busy::changed`]); rounds ask it which uploads to hold
 //! ([`Busy::held_until`]). In memory only, at most [`MAX_FILES`] files.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -88,11 +88,12 @@ pub struct Busy {
 struct Inner {
     settings: Settings,
     files: HashMap<u128, File>,
+    by_age: BTreeSet<(bool, Instant, u128)>,
 }
 
 impl Busy {
     pub fn new(settings: Settings) -> Self {
-        Self { inner: Mutex::new(Inner { settings, files: HashMap::new() }) }
+        Self { inner: Mutex::new(Inner { settings, ..Inner::default() }) }
     }
 
     /// The settings changed (`config.toml` is read again at every wake-up):
@@ -115,6 +116,7 @@ impl Busy {
                 f.since = Some(last);
             }
         }
+        g.by_age = g.files.iter().map(|(&id, f)| (f.since.is_some(), f.last, id)).collect();
     }
 
     /// The file with ID `id` was written at `now`.
@@ -124,30 +126,27 @@ impl Busy {
         if !s.on {
             return;
         }
-        if g.files.len() >= MAX_FILES && !g.files.contains_key(&id) {
-            g.forget_idle(now);
-            // The one written longest ago, a busy one only if all are.
-            if g.files.len() >= MAX_FILES
-                && let Some(oldest) = g.files.iter().min_by_key(|(_, f)| (f.since.is_some(), f.last)).map(|(k, _)| *k)
-            {
-                g.files.remove(&oldest);
-            }
-        }
-        let f = g.files.entry(id).or_insert(File { recent: Vec::new(), last: now, since: None });
-        if f.recent.last().is_some_and(|t| now.saturating_duration_since(*t) < ONE_SAVE) {
-            f.last = now;
-            return;
+        let mut f = g.files.remove(&id).unwrap_or_else(|| File { recent: Vec::new(), last: now, since: None });
+        g.by_age.remove(&(f.since.is_some(), f.last, id));
+        if g.files.len() >= MAX_FILES
+            && let Some((_, _, oldest)) = g.by_age.pop_first()
+        {
+            g.files.remove(&oldest);
         }
         f.last = now;
-        f.recent.retain(|t| now.saturating_duration_since(*t) <= s.window);
-        f.recent.push(now);
-        let keep = s.changes.clamp(2, MAX_CHANGES) as usize;
-        if f.recent.len() > keep {
-            f.recent.remove(0);
+        if f.recent.last().is_none_or(|t| now.saturating_duration_since(*t) >= ONE_SAVE) {
+            f.recent.retain(|t| now.saturating_duration_since(*t) <= s.window);
+            f.recent.push(now);
+            let keep = s.changes.clamp(2, MAX_CHANGES) as usize;
+            if f.recent.len() > keep {
+                f.recent.remove(0);
+            }
+            if f.since.is_none() && f.recent.len() >= keep {
+                f.since = Some(now);
+            }
         }
-        if f.since.is_none() && f.recent.len() >= keep {
-            f.since = Some(now);
-        }
+        g.by_age.insert((f.since.is_some(), now, id));
+        g.files.insert(id, f);
     }
 
     /// Until when an upload of `id` waits, if it's busy at `now`: when it
@@ -167,6 +166,9 @@ impl Busy {
             // changes still count), so a file that never stops is sent
             // about every `max`.
             f.since = None;
+            let last = f.last;
+            g.by_age.remove(&(true, last, id));
+            g.by_age.insert((false, last, id));
             return None;
         }
         Some(until)
@@ -174,15 +176,6 @@ impl Busy {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
-    }
-}
-
-impl Inner {
-    /// Forgets files that aren't busy and haven't changed within the
-    /// window: nothing about them affects an upload any more.
-    fn forget_idle(&mut self, now: Instant) {
-        let window = self.settings.window;
-        self.files.retain(|_, f| f.since.is_some() || now.saturating_duration_since(f.last) <= window);
     }
 }
 

@@ -245,7 +245,7 @@ fn done_detail(op: &Op) -> &'static str {
     }
 }
 
-/// A restore that didn't run or lost its connection keeps its original
+/// A restore that didn't run, hit a busy file, or lost its connection keeps its original
 /// preconditions and waits. Other outcomes are recorded in Activity.
 pub fn ran(store: &mut Store, q: &Queued, report: &oneup_exec::Report) -> Result<()> {
     if q.asked.is_empty() {
@@ -270,6 +270,9 @@ pub fn ran(store: &mut Store, q: &Queued, report: &oneup_exec::Report) -> Result
                     log.push(entry(ActivityOutcome::Done, a.path.clone(), done_detail(&a.op).into()));
                 }
             } else if let Some((_, s)) = report.skipped.iter().find(|(o, _)| *o == a.op) {
+                if matches!(s, oneup_exec::Skip::Busy | oneup_exec::Skip::Database) {
+                    continue;
+                }
                 let why = format!("not restored: {}", crate::sync::skip_label(*s));
                 log.push(entry(ActivityOutcome::Failed, a.path.clone(), why));
             } else if let Some((_, e)) = report.failed.iter().find(|(o, _)| *o == a.op) {
@@ -315,6 +318,9 @@ mod tests {
             failed: vec![(op.clone(), oneup_exec::Failure { message: "connection lost".into(), connection: true })],
             ..Default::default()
         };
+        ran(&mut store, &q, &report).unwrap();
+        assert_eq!(store.read(waiting).unwrap(), std::slice::from_ref(&asked));
+        let report = oneup_exec::Report { skipped: vec![(op.clone(), oneup_exec::Skip::Busy)], ..Default::default() };
         ran(&mut store, &q, &report).unwrap();
         assert_eq!(store.read(waiting).unwrap(), [asked]);
 

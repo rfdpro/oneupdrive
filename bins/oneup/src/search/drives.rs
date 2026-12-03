@@ -587,7 +587,7 @@ fn update_drive(
             None => match scan
                 .root()
                 .journal
-                .map(|from| JournalPump::start(&drive.root, from, pump_records(cache_kib)))
+                .map(|from| JournalPump::start(&drive.root, from, JournalPump::records_for_cache(cache_kib)))
                 .transpose()
             {
                 Ok(Some(started)) => scan.follow_pumped(pump.insert(started), &keep_going),
@@ -656,13 +656,6 @@ fn update_drive(
         }
     }
     Ok(Updated::Stopped)
-}
-
-/// The most journal records a drive's pump holds unapplied (about 100 bytes
-/// of memory each, so 26 to 400 MiB), from the memory profile's page cache:
-/// a burst of 300,000 records in a minute must fit while a scan step writes.
-fn pump_records(cache_kib: u32) -> usize {
-    (cache_kib as usize * 1024 / 100).clamp(1 << 18, 1 << 22)
 }
 
 /// The journal no longer has the records a catalog needs: only a scan from
@@ -892,7 +885,7 @@ impl<'a> Others<'a> {
         }
         let observer = Observer::open(store, cfg).ok()?;
         let name = drive.root.display().to_string();
-        match JournalPump::start(&drive.root, observer.position(), pump_records(cache_kib)) {
+        match JournalPump::start(&drive.root, observer.position(), JournalPump::records_for_cache(cache_kib)) {
             Ok(pump) => Some(Followed { name, observer, pump }),
             Err(e) => {
                 tracing::info!(drive = %name, error = %format!("{e:#}"), "drive index left for its turn");

@@ -442,6 +442,105 @@ fn a_scan_whose_journal_lost_records_starts_over() {
 }
 
 #[test]
+fn recovery_restarts_a_stale_unfinished_scan_and_replays_changes_through_the_end() {
+    use oneup_local::observe::Observer;
+
+    let t = Tmp::new("recover-stale");
+    let gone = t.file("old.txt", b"old");
+    let cfg = Config { batch_dirs: 1, ..Config::new(ExcludeSet::none()) };
+    let mut scan = Scan::open(Store::open_in_memory().unwrap(), &t.path, cfg.clone()).unwrap();
+    assert!(scan.step().unwrap());
+    let mut store = scan.into_store();
+    store.write(|o| o.local_set_journal_cursor(i64::MAX)).unwrap();
+
+    let (mut scan, pump) = Scan::open_recovery(store, &t.path, cfg.clone()).unwrap();
+    let pump = pump.unwrap();
+    assert_eq!(scan.start(), Start::Replaced(Replaced::JournalLost));
+    assert!(scan.step().unwrap());
+    assert!(!scan.step().unwrap());
+    std::fs::remove_file(gone).unwrap();
+    t.file("new.txt", b"new");
+
+    let mut observer = Observer::open(scan.into_store(), cfg).unwrap();
+    observer.finish_recovery(&pump).unwrap();
+    let store = observer.into_store();
+    assert_eq!(names(&store), BTreeSet::from(["/new.txt".into()]));
+    invariants(&store);
+}
+
+#[test]
+fn a_busy_folder_stays_queued_until_it_can_be_listed() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let t = Tmp::new("busy-folder");
+    t.file("child/file.txt", b"still here");
+    let cfg = Config { batch_dirs: 1, ..Config::new(ExcludeSet::none()) };
+    let mut scan = Scan::open(Store::open_in_memory().unwrap(), &t.path, cfg).unwrap();
+    assert!(scan.step().unwrap());
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+        .open(t.path.join("child"))
+        .unwrap();
+    assert!(matches!(scan.step(), Err(Error::Io(e)) if e.is_busy()));
+    drop(held);
+    assert!(scan.run().unwrap().finished);
+    assert!(names(&scan.into_store()).contains("/child/file.txt"));
+}
+
+#[test]
+fn the_live_backlog_replays_through_a_bookmark_the_journal_no_longer_covers() {
+    use oneup_local::observe::{Error, JournalTail, Observer, Rescan};
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let t = Tmp::new("live-backlog");
+    let cfg = Config::new(ExcludeSet::none());
+    let mut scan = Scan::open(Store::open_in_memory().unwrap(), &t.path, cfg.clone()).unwrap();
+    assert!(scan.run().unwrap().finished);
+    let from = scan.root().journal.unwrap();
+    let mut store = scan.into_store();
+    let expired = (from.0, -1);
+    store.write(|o| o.local_set_journal_cursor(expired.1)).unwrap();
+    let mut observer = Observer::open(store, cfg).unwrap();
+    assert!(matches!(observer.catch_up(), Err(Error::NeedsRescan(Rescan::JournalWrapped))));
+
+    let file = t.file("made-during-round.txt", b"new");
+    let id = oneup_ntfs::win::file_id(&oneup_ntfs::win::open_path_for_attributes(&file).unwrap()).unwrap().1;
+    let mut tail = JournalTail::open(&t.path, Some(from)).unwrap();
+    let target = tail.position().1 + tail.behind().unwrap();
+    let (pump, feed) = JournalPump::live(1 << 18);
+    assert!(matches!(observer.catch_up_live(&pump), Err(Error::NeedsRescan(Rescan::JournalWrapped))));
+    // Stand in for the record stream the watcher read while the observer
+    // still had the old bookmark. The volume journal itself is untouched.
+    let mut cursor = expired;
+    let mut found = false;
+    while cursor.1 < target {
+        let mut read = tail.next(false).unwrap();
+        let next = tail.position();
+        assert!(!read.lost);
+        found |= read.records.iter().any(|r| r.file_id == id);
+        read.start = cursor;
+        feed.publish(&read);
+        assert!(next.1 > cursor.1, "the file's create record is in the journal");
+        cursor = next;
+    }
+    assert!(found);
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+        .open(&t.path)
+        .unwrap();
+    assert!(matches!(observer.catch_up_live(&pump), Err(Error::Busy)));
+    assert_eq!(observer.position(), expired, "the failed batch did not advance the cursor");
+    drop(held);
+    observer.catch_up_live(&pump).unwrap();
+    assert!(names(observer.store()).contains("/made-during-round.txt"));
+    invariants(observer.store());
+}
+
+#[test]
 fn automatic_recovery_refuses_another_folder_without_changing_the_scan() {
     let original = Tmp::new("recovery-original");
     original.file("child/a.txt", b"a");

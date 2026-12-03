@@ -158,7 +158,8 @@ fn clear_one(root: &Path, item: &LeftItem) -> Result<Option<Outcome>> {
 
 fn win_error(e: provider::Error) -> Error {
     match e {
-        provider::Error::Io(io) => Error::Io(io),
+        provider::Error::Io(io) => io.into(),
+        provider::Error::Win { ref source, .. } if win::windows_error_is_busy(source) => Error::Busy,
         other => {
             tracing::warn!(error = %other, "Windows refused to release the folder");
             Error::Changed

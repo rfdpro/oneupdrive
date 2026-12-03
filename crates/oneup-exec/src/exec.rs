@@ -17,8 +17,8 @@ use oneup_rules::ExcludeSet;
 use oneup_rules::database::Databases;
 use oneup_store::{Kind, LocalKind, LocalRow, Ops, RemoteRow, Store};
 use oneup_sync::{
-    Base, Dir, Hash, Keep, Link, LocalId, LocalPre, NodeKind, Op, ROOT, RemoteId, RemotePre, Sid, Vacates,
-    conflict_candidate, fold,
+    Base, Dir, Hash, Keep, Link, LocalId, LocalPre, NodeKind, Op, ROOT, RemoteId, RemotePre, STAMP_UNKNOWN, Sid,
+    Vacates, conflict_candidate, fold,
 };
 
 use crate::blocking::{Jobs, OffTask, Settle};
@@ -158,6 +158,10 @@ pub struct Report {
     /// Set if the round stopped early: the sync folder failed its identity
     /// check, or the state database failed.
     pub halted: Option<String>,
+    /// A transient lock stopped the round while recording or recovering an operation.
+    pub retry_halt: Option<RetryHalt>,
+    /// The caller requested a fresh observation before taking more operations.
+    pub yielded: bool,
     /// Done, but an old copy the gate allowed to drop was kept in the
     /// version store instead: it wasn't provably the version OneDrive has
     /// (see [`OldCopy::DropIfSynced`]).
@@ -328,7 +332,7 @@ enum Rescued {
     Nothing,
     /// Not now: the record as far as it got, and why.
     Later(Box<Rescue>, String),
-    Halt(String),
+    Halt(RoundHalt),
 }
 
 /// What a rescue came to, once its record is updated.
@@ -337,13 +341,71 @@ enum RescueEnd {
     Nothing,
     Waits(String),
     GaveUp(String),
-    Halt(String),
+    Halt(RoundHalt),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RetryHalt {
+    #[error("state database: {0}")]
+    State(#[source] oneup_store::Error),
+    #[error("a file needed to finish an interrupted cloud update is busy")]
+    File,
+    #[error("the sync folder or its marker is busy")]
+    Root,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum RoundHalt {
+    #[error("{0}")]
+    Message(String),
+    #[error(transparent)]
+    Retry(RetryHalt),
+}
+
+impl From<String> for RoundHalt {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
+impl From<&str> for RoundHalt {
+    fn from(message: &str) -> Self {
+        Self::Message(message.into())
+    }
+}
+
+impl From<oneup_store::Error> for RoundHalt {
+    fn from(error: oneup_store::Error) -> Self {
+        if error.is_busy() {
+            Self::Retry(RetryHalt::State(error))
+        } else {
+            Self::Message(format!("state database: {error}"))
+        }
+    }
+}
+
+impl Report {
+    fn stop(&mut self, reason: RoundHalt) {
+        let busy = matches!(reason, RoundHalt::Retry(_));
+        if matches!(&reason, RoundHalt::Message(m) if m == NOT_RUN)
+            || (self.halted.is_some() && (self.retry_halt.is_none() || busy))
+        {
+            return;
+        }
+        tracing::warn!(%reason, "round halted");
+        self.halted = Some(reason.to_string());
+        self.retry_halt = match reason {
+            RoundHalt::Retry(error) => Some(error),
+            RoundHalt::Message(_) => None,
+        };
+    }
 }
 
 fn fail_text(f: &Fail) -> String {
     match f {
         Fail::Skip(s) => format!("{s:?}"),
-        Fail::Failed(m) | Fail::Connection(m) | Fail::Halt(m) => m.clone(),
+        Fail::Failed(m) | Fail::Connection(m) => m.clone(),
+        Fail::Halt(reason) => reason.to_string(),
         Fail::NotNow => "not now".into(),
     }
 }
@@ -352,9 +414,17 @@ enum Fail {
     Skip(Skip),
     Failed(String),
     Connection(String),
-    Halt(String),
+    Halt(RoundHalt),
     /// The caller's check refused it (see [`Report::not_run`]).
     NotNow,
+}
+
+fn pin_recovery_failure(error: FxError) -> Fail {
+    let reason = match error {
+        FxError::Busy => RoundHalt::Retry(RetryHalt::File),
+        other => format!("couldn't restore a file's pin after a cloud update: {other}").into(),
+    };
+    Fail::Halt(reason)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -383,7 +453,7 @@ impl From<FxError> for Fail {
             FxError::NotEmpty => Fail::Skip(Skip::NotEmpty),
             FxError::DatabaseWaits => Fail::Skip(Skip::Database),
             FxError::BadName | FxError::NotOrdinary | FxError::Outside | FxError::WrongOp => Fail::Skip(Skip::Refused),
-            FxError::RootChanged(_) | FxError::OtherEngine(_) => Fail::Halt(e.to_string()),
+            FxError::RootChanged(_) | FxError::OtherEngine(_) => Fail::Halt(e.to_string().into()),
             FxError::KeptAside { .. } | FxError::Win(_) | FxError::Io(_) => Fail::Failed(e.to_string()),
         }
     }
@@ -391,7 +461,7 @@ impl From<FxError> for Fail {
 
 impl From<oneup_store::Error> for Fail {
     fn from(e: oneup_store::Error) -> Self {
-        Fail::Halt(format!("state database: {e}"))
+        Fail::Halt(e.into())
     }
 }
 
@@ -403,7 +473,8 @@ impl From<CloudError> for Fail {
             CloudError::NotEmpty => Fail::Skip(Skip::NotEmpty),
             CloudError::Full => Fail::Skip(Skip::CloudFull),
             CloudError::Connection(m) => Fail::Connection(m),
-            CloudError::Io(_) | CloudError::Other(_) | CloudError::TooManyItems => Fail::Failed(e.to_string()),
+            CloudError::Io(io) => FxError::from(io).into(),
+            CloudError::Other(_) | CloudError::TooManyItems => Fail::Failed(e.to_string()),
         }
     }
 }
@@ -440,7 +511,7 @@ struct Notes {
     given_up: Option<String>,
     /// Done, but the round stops after it (the store failed, or the sync
     /// folder its identity check, while keeping such a version).
-    halt: Option<String>,
+    halt: Option<RoundHalt>,
     /// Skipped: the database it sends or replaces waits.
     database: Option<DbState>,
     /// Sent: the database format its content or name says it is.
@@ -476,11 +547,8 @@ fn record(report: &mut Report, op: Op, outcome: Res, notes: Notes) {
                 report.rescues_given_up.push(name);
             }
             report.done.push(op);
-            if let Some(m) = notes.halt
-                && report.halted.is_none()
-            {
-                tracing::warn!(reason = %m, "round halted");
-                report.halted = Some(m);
+            if let Some(reason) = notes.halt {
+                report.stop(reason);
             }
         }
         Err(Fail::Skip(s)) => {
@@ -493,12 +561,7 @@ fn record(report: &mut Report, op: Op, outcome: Res, notes: Notes) {
         Err(Fail::Failed(message)) => record_failure(report, op, message, false),
         Err(Fail::Connection(message)) => record_failure(report, op, message, true),
         Err(Fail::NotNow) => report.not_run.push(op),
-        Err(Fail::Halt(m)) => {
-            if m != NOT_RUN && report.halted.is_none() {
-                tracing::warn!(reason = %m, "round halted");
-                report.halted = Some(m);
-            }
-        }
+        Err(Fail::Halt(reason)) => report.stop(reason),
     }
 }
 
@@ -1150,8 +1213,13 @@ impl<C: Cloud> Executor<C> {
 
     /// The rescues earlier rounds couldn't finish, tried again (oldest
     /// first). Given-up ones are only listed, until they're old.
-    async fn retry_rescues(&self, store: &Db<'_>, report: &mut Report) -> Result<(), String> {
-        let waiting = store.read(|o| o.meta_under(Rescue::KEY)).map_err(|e| e.to_string())?;
+    async fn retry_rescues(
+        &self,
+        store: &Db<'_>,
+        report: &mut Report,
+        may_start: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), RoundHalt> {
+        let waiting = store.read(|o| o.meta_under(Rescue::KEY))?;
         for (key, text) in waiting {
             let Some(r) = Rescue::parse(&text) else {
                 let _ = store.write(|o| Ok::<_, Fail>(o.meta_delete(&key)?)).await;
@@ -1162,6 +1230,10 @@ impl<C: Cloud> Executor<C> {
                     let _ = store.write(|o| Ok::<_, Fail>(o.meta_delete(&key)?)).await;
                 }
                 continue;
+            }
+            if !may_start() {
+                report.yielded = true;
+                return Ok(());
             }
             match self.rescue_recorded(store, &key, r).await {
                 RescueEnd::Kept(copy) => {
@@ -1301,7 +1373,7 @@ impl<C: Cloud> Executor<C> {
         let h = match read.and_then(|r| r) {
             Ok(h) => h,
             Err(e) if oneup_effects::ChangedMeanwhile::is(&e) => return Err(Fail::Skip(Skip::Changed)),
-            Err(e) => return Err(Fail::Failed(e.to_string())),
+            Err(e) => return Err(FxError::from(e).into()),
         };
         let hash = h.finalize();
         if i64::try_from(h.len()).ok() != Some(size) {
@@ -1391,22 +1463,53 @@ impl<C: Cloud> Executor<C> {
         follow: &Follow<'_>,
         follow_max: usize,
     ) -> Report {
+        self.run_prioritized(store, approved, done, may_run, follow, follow_max, &|| true).await
+    }
+
+    /// Stops admitting new operations when `may_start` refuses. Operations
+    /// already under way finish under their original controls and reservation.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_prioritized(
+        &self,
+        store: &mut Store,
+        approved: Vec<Approved>,
+        done: &(dyn Fn(usize) + Sync),
+        may_run: &(dyn Fn(&Op) -> bool + Sync),
+        follow: &Follow<'_>,
+        follow_max: usize,
+        may_start: &(dyn Fn() -> bool + Sync),
+    ) -> Report {
         let mut report = Report::default();
         if let Err(e) = self.fs.check_root() {
-            report.halted = Some(e.to_string());
+            let reason = match e {
+                FxError::Busy => RoundHalt::Retry(RetryHalt::Root),
+                _ => e.to_string().into(),
+            };
+            report.stop(reason);
             return report;
         }
         // However the round ends, nothing it started is still running.
         let _settle = Settle(&self.jobs);
         let db = Db::new(store);
         // Records left by a round that was cut short.
-        if let Err(Fail::Halt(m) | Fail::Failed(m) | Fail::Connection(m)) = self.recover_all(&db).await {
-            report.halted = Some(m);
+        match self.recover_all(&db).await {
+            Err(Fail::Halt(reason)) => {
+                report.stop(reason);
+                return report;
+            }
+            Err(Fail::Failed(m) | Fail::Connection(m)) => {
+                report.stop(m.into());
+                return report;
+            }
+            _ => {}
+        }
+        if !may_start() {
+            report.yielded = true;
             return report;
         }
         // Edits earlier uploads went over that couldn't be kept then.
-        if let Err(m) = self.retry_rescues(&db, &mut report).await {
-            report.halted = Some(m);
+        if let Err(reason) = self.retry_rescues(&db, &mut report, may_start).await {
+            report.stop(reason);
             return report;
         }
         let limits = self.parallel();
@@ -1426,10 +1529,11 @@ impl<C: Cloud> Executor<C> {
         let mut outcomes: VecDeque<Option<(Op, Res, Notes)>> = VecDeque::new();
         let mut next = 0;
         loop {
+            report.yielded |= !may_start();
             // A run of independent cloud metadata changes goes in one batch;
             // each keeps its own precondition and outcome.
             let first_new = waiting.len();
-            while next - reported < WINDOW && !pending.is_empty() {
+            while !report.yielded && next - reported < WINDOW && !pending.is_empty() {
                 let (n, claims) = batch_of(&db, pending.make_contiguous());
                 waiting.push_back(Unit { start: next, group: pending.drain(..n).map(Arc::new).collect(), claims });
                 next += n;
@@ -1445,7 +1549,7 @@ impl<C: Cloud> Executor<C> {
             // nothing before it still waiting conflicts with it.
             let mut earlier = Held::default();
             let mut k = 0;
-            while k < waiting.len() && held.units < limits.ops && held.alone == 0 {
+            while !report.yielded && k < waiting.len() && held.units < limits.ops && held.alone == 0 {
                 let c = &waiting[k].claims;
                 let ready = if c.alone {
                     held.units == 0 && k == 0
@@ -1461,6 +1565,10 @@ impl<C: Cloud> Executor<C> {
                     k += 1;
                     continue;
                 }
+                if !may_start() {
+                    report.yielded = true;
+                    break;
+                }
                 let Some(u) = waiting.remove(k) else { break };
                 held.add(&u.claims);
                 running.push(self.unit(&db, u, &full, may_run));
@@ -1470,7 +1578,8 @@ impl<C: Cloud> Executor<C> {
             let len = u.group.len();
             done(len);
             let halted = finished.iter().any(|(r, notes)| halts(r, notes));
-            if !halted && followed < follow_max {
+            report.yielded |= !may_start();
+            if !halted && !report.yielded && followed < follow_max {
                 let mut more = self.follow(&db, &u.group, &finished, follow, follow_max - followed);
                 more.truncate(follow_max - followed);
                 followed += more.len();
@@ -1612,6 +1721,15 @@ impl<C: Cloud> Executor<C> {
                 Ok(m) => {
                     metas.push(m);
                     sent.push(k);
+                }
+                Err(e @ Fail::Halt(_)) => {
+                    // No requests have left yet. A state failure stops
+                    // this batch before any of its cloud effects.
+                    outcomes[k] = Some(Err(e));
+                    return outcomes
+                        .into_iter()
+                        .map(|o| o.unwrap_or_else(|| Err(Fail::Halt(NOT_RUN.into()))))
+                        .collect();
                 }
                 Err(e) => outcomes[k] = Some(Err(e)),
             }
@@ -1922,16 +2040,21 @@ impl<C: Cloud> Executor<C> {
                 if self.fs.on_demand()
                     && let Some(row) = row
                 {
-                    let converted = match kind {
-                        NodeKind::Folder => self.fs.convert_folder(local.id, &folder_version(&row)),
-                        _ => match (version(&row), local.stamp) {
-                            (Some(mut v), Some((_, mtime))) if row.qxh == *hash => {
-                                v.modified = mtime;
-                                self.fs.convert_in_sync(local, &v)
+                    let converted = self
+                        .off_task(a, move |fs, a| {
+                            let Op::Pair { kind, local, hash, .. } = a.op() else { return Err(FxError::WrongOp) };
+                            match kind {
+                                NodeKind::Folder => fs.convert_folder(local.id, &folder_version(&row)),
+                                _ => match (version(&row), local.stamp) {
+                                    (Some(mut v), Some((_, mtime))) if row.qxh == *hash => {
+                                        v.modified = mtime;
+                                        fs.convert_in_sync(local, &v)
+                                    }
+                                    _ => Ok(()),
+                                },
                             }
-                            _ => Ok(()),
-                        },
-                    };
+                        })
+                        .await?;
                     if let Err(e) = converted {
                         tracing::debug!(error = %e, "an item already here wasn't made a placeholder");
                     }
@@ -1942,6 +2065,12 @@ impl<C: Cloud> Executor<C> {
                 store
                     .write(|o| {
                         let Some(was) = o.synced_get(b.sid)? else { return Err(Fail::Skip(Skip::Changed)) };
+                        if was.local_mtime == STAMP_UNKNOWN
+                            && b.local_mtime != STAMP_UNKNOWN
+                            && let (Some(id), Some(hash)) = (b.local, b.hash)
+                        {
+                            need(o.local_hash_get(id.0, b.size, b.local_mtime)? == Some(hash))?;
+                        }
                         o.synced_put(b)?;
                         // A folder deleted and made again: what's under it
                         // waited for this, and this round clears its marks.
@@ -1961,7 +2090,32 @@ impl<C: Cloud> Executor<C> {
                     .await
             }
             Op::Hash(pre) => {
-                let hashed = self.off_task(a, |fs, a| fs.apply(a)).await??;
+                let uploaded = if self.fs.on_demand() && self.cloud.content_key().is_none() {
+                    store.read(|o| {
+                        let Some((size, mtime)) = pre.stamp else { return Ok(None) };
+                        let Some(base) = o.synced_by_local(pre.id.0)? else { return Ok(None) };
+                        if base.local_mtime != STAMP_UNKNOWN || base.size != size {
+                            return Ok(None);
+                        }
+                        let Some(remote) = base.remote else { return Ok(None) };
+                        let Some(row) = o.get_item(&remote.0)? else { return Ok(None) };
+                        if row.etag.as_deref() != Some(base.remote_etag.as_str())
+                            || row.size != size
+                            || row.qxh != base.hash
+                        {
+                            return Ok(None);
+                        }
+                        Ok(version(&row).map(|v| Version { modified: mtime, ..v }))
+                    })?
+                } else {
+                    None
+                };
+                let hashed = self
+                    .off_task(a, move |fs, a| match &uploaded {
+                        Some(v) => fs.recheck_uploaded(a, v),
+                        None => fs.apply(a),
+                    })
+                    .await??;
                 let Done::Hashed { hash, size, mtime } = hashed else { return Err(odd()) };
                 self.crash_point()?;
                 store.write(|o| Ok(o.local_hash_put(pre.id.0, size, mtime, &hash)?)).await
@@ -2015,7 +2169,7 @@ impl<C: Cloud> Executor<C> {
                             let fs = Arc::clone(&self.fs);
                             match src.with(move |s| fs.watch_database(s)).await {
                                 Ok(Ok(())) => {}
-                                Ok(Err(FxError::DatabaseWaits)) | Err(_) => return Err(Fail::Skip(Skip::Changed)),
+                                Err(_) => return Err(Fail::Skip(Skip::Changed)),
                                 Ok(Err(e)) => return Err(e.into()),
                             }
                         }
@@ -2046,25 +2200,43 @@ impl<C: Cloud> Executor<C> {
                     }
                 };
                 self.crash_point()?;
-                // Written after its last read: what was sent is one version,
-                // but the stamp no longer vouches for what's here, so the
-                // next round hashes the file again (a same-size write that
-                // kept the time would otherwise look synced).
-                // A read lost with its thread counts as written: nothing
-                // vouches for the file.
-                let written = !src.get().is_some_and(oneup_effects::UploadSource::unchanged);
+                // After the read handle closes or breaks, its stamp can't
+                // vouch for what's here. The next round hashes again, even
+                // if an edit kept both the size and time.
+                let mut must_recheck = !src.get().is_some_and(oneup_effects::UploadSource::unchanged);
                 // The keyed hash of what was sent, for a cloud that keeps
                 // something else (see `Cloud::content_key`).
                 let mac = src.hash.mac();
                 drop(src);
-                let local_mtime = if written { STAMP_UNKNOWN } else { mtime };
                 store.write(|o| Ok::<_, Fail>(o.upsert_item(&row, false)?)).await?;
                 if row.qxh != Some(sent) || i64::try_from(sent_len).ok() != Some(size) || row.size != size {
                     return Err(Fail::Skip(Skip::ContentMismatch));
                 }
+                if self.fs.on_demand()
+                    && !must_recheck
+                    && let Some(mut v) = version(&row)
+                {
+                    v.modified = mtime;
+                    let pre = LocalPre { id: local.id, stamp: Some((size, mtime)) };
+                    let failed = match self.off_task(a, move |fs, _| fs.mark_uploaded(&pre, &v)).await {
+                        Ok(Ok(())) => false,
+                        Ok(Err(e)) => {
+                            tracing::debug!(error = %e, "an uploaded file wasn't marked in sync");
+                            true
+                        }
+                        Err(e) => {
+                            tracing::debug!(error = %fail_text(&e), "upload verification did not run");
+                            true
+                        }
+                    };
+                    must_recheck = failed && self.cloud.content_key().is_none();
+                }
+                let local_mtime = if must_recheck { STAMP_UNKNOWN } else { mtime };
                 store
                     .write(|o| {
-                        if !written {
+                        if must_recheck {
+                            o.local_hash_forget(local.id.0)?;
+                        } else {
                             o.local_hash_put(local.id.0, size, mtime, &sent)?;
                             if let Some(mac) = &mac {
                                 o.content_mac_put(local.id.0, size, mtime, mac)?;
@@ -2074,19 +2246,6 @@ impl<C: Cloud> Executor<C> {
                         link_row(o, *link, b)
                     })
                     .await?;
-                // On demand: the file now is (or stays) a placeholder in sync
-                // with what was sent. Best effort: if it changed meanwhile,
-                // the next round sends it again.
-                if self.fs.on_demand()
-                    && !written
-                    && let Some(mut v) = version(&row)
-                {
-                    v.modified = mtime;
-                    let pre = LocalPre { id: local.id, stamp: Some((size, mtime)) };
-                    if let Err(e) = self.fs.mark_uploaded(&pre, &v) {
-                        tracing::debug!(error = %e, "an uploaded file wasn't marked in sync");
-                    }
-                }
                 self.finish_rescue(store, rescue, notes).await
             }
             // Files On-Demand: a placeholder instead of the content (no
@@ -2672,9 +2831,7 @@ impl<C: Cloud> Executor<C> {
         let Some(p) = store.write(|o| Ok::<_, Fail>(o.meta_get(key)?)).await? else { return Ok(()) };
         let pending = Pending::decode(&p);
         if let Some(Pending::Pinned { local, created }) = &pending {
-            self.fs
-                .restore_placeholder_pin(*local, *created)
-                .map_err(|e| Fail::Halt(format!("couldn't restore a file's pin after a cloud update: {e}")))?;
+            self.fs.restore_placeholder_pin(*local, *created).map_err(pin_recovery_failure)?;
         }
         let undo = match &pending {
             // Recycling and replacing take the item out of the folder.
@@ -2986,10 +3143,6 @@ fn link_row(o: &Ops<'_>, link: Link, b: Base) -> Res {
     Ok(())
 }
 
-/// A synced file's last-write time when it isn't known: no file has it,
-/// so the next round sees the file as changed and hashes it.
-const STAMP_UNKNOWN: i64 = 0;
-
 fn file_base(
     parent: Sid,
     name: &str,
@@ -3031,6 +3184,38 @@ fn folder_base(parent: Sid, name: &str, local: LocalId, remote: &RemoteRow) -> B
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn executor_preserves_state_contention_but_a_permanent_halt_takes_precedence() {
+        let error = oneup_store::Error::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        ));
+        let Err(Fail::Halt(reason)) = Res::<()>::Err(error.into()) else { panic!("the executor must stop") };
+        let mut report = Report::default();
+        report.stop(reason);
+        assert!(matches!(&report.retry_halt, Some(RetryHalt::State(e)) if e.is_busy()));
+        report.stop("the sync folder was replaced".into());
+        assert!(report.retry_halt.is_none());
+        assert_eq!(report.halted.as_deref(), Some("the sync folder was replaced"));
+    }
+
+    #[test]
+    fn a_busy_pin_recovery_waits_and_other_errors_stop() {
+        assert!(matches!(pin_recovery_failure(FxError::Busy), Fail::Halt(RoundHalt::Retry(RetryHalt::File))));
+        assert!(matches!(pin_recovery_failure(FxError::Changed), Fail::Halt(RoundHalt::Message(_))));
+    }
+
+    #[test]
+    fn native_file_io_lock_errors_take_the_busy_path() {
+        for code in [32, 33, 391, 1224] {
+            assert!(matches!(
+                Fail::from(CloudError::Io(std::io::Error::from_raw_os_error(code))),
+                Fail::Skip(Skip::Busy)
+            ));
+        }
+        assert!(matches!(Fail::from(CloudError::Io(std::io::Error::from_raw_os_error(5))), Fail::Failed(_)));
+    }
 
     #[test]
     fn pending_records_round_trip() {

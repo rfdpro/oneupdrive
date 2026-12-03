@@ -360,6 +360,10 @@ pub trait Source: Read + Send {
     fn resumable(&self) -> bool {
         false
     }
+
+    /// The upload has buffered its last bytes and won't read the source
+    /// again. A source that holds a local file can release it here.
+    fn release(&mut self) {}
 }
 
 impl Source for &[u8] {}

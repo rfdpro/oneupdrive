@@ -240,6 +240,7 @@ pub struct LocalStats {
 ///   as ordinary files.
 pub const LOCAL_SCAN_FORMAT: &str = "2";
 const LOCAL_SCAN_FORMAT_KEY: &str = "local_scan_format";
+const LOCAL_RECOVERY_KEY: &str = "local_recovery_pending";
 
 /// Children of `?1` named `?3` (folded), `?2` characters long (see
 /// `remote_named_sql`).
@@ -332,7 +333,16 @@ impl Ops<'_> {
         let same = self
             .local_root()?
             .is_some_and(|r| r.volume_serial == root.volume_serial && r.root_file_id == root.root_file_id);
+        self.meta_delete(LOCAL_RECOVERY_KEY)?;
         self.pins_hold_for_rescan(same)?;
+        // A journal gap can hide a write that kept the same stamp. Rehash
+        // uploads whose local version had yet to be confirmed.
+        self.c.execute(
+            "DELETE FROM local_hash WHERE file_id IN (
+                SELECT local_id FROM synced_item WHERE local_mtime = ?1 AND local_id IS NOT NULL
+            )",
+            [oneup_sync::STAMP_UNKNOWN],
+        )?;
         self.c.execute_batch("DELETE FROM local_scan_queue; DELETE FROM local_item; DELETE FROM local_root;")?;
         self.c.execute(
             "INSERT INTO local_root (id, path, volume_serial, root_file_id, rules, journal_id, start_usn,
@@ -364,6 +374,19 @@ impl Ops<'_> {
     pub fn local_finish(&self, finished_at_ms: i64) -> Result<()> {
         self.c.execute("UPDATE local_root SET finished_at = ?1 WHERE id = 1", [finished_at_ms])?;
         Ok(())
+    }
+
+    /// Recovery still needs journal replay and deletion reconciliation after listing finishes.
+    pub fn local_recovery_pending(&self) -> Result<bool> {
+        Ok(self.meta_get(LOCAL_RECOVERY_KEY)?.is_some())
+    }
+
+    pub fn local_recovery_begin(&self) -> Result<()> {
+        self.meta_set(LOCAL_RECOVERY_KEY, "1")
+    }
+
+    pub fn local_recovery_finish(&self) -> Result<()> {
+        self.meta_delete(LOCAL_RECOVERY_KEY)
     }
 
     /// Stores an entry. Idempotent for the same (id, parent, name); see

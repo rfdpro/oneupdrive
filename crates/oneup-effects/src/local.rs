@@ -106,7 +106,13 @@ pub enum Error {
     #[error(transparent)]
     Win(win::Error),
     #[error(transparent)]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
+}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        if win::io_is_busy(&e) { Self::Busy } else { Self::Io(e) }
+    }
 }
 
 impl From<win::Error> for Error {
@@ -431,7 +437,7 @@ impl LocalFs {
         if let Some(info) = oneup_cfapi::other_sync_root(root) {
             return Err(Error::OtherEngine(info.provider_name));
         }
-        let h = win::open_dir(root).map_err(|_| Error::RootChanged("the sync folder can't be opened"))?;
+        let h = win::open_dir(root).map_err(root_open_error)?;
         let (serial, id) = win::file_id(&h)?;
         if serial != volume_serial || id != FileId(root_id) {
             return Err(Error::RootChanged("a different folder is at the sync folder's path"));
@@ -520,13 +526,14 @@ impl LocalFs {
     /// Re-checks the sync folder's identity: same path, same volume and
     /// file ID, same marker. The executor calls this before every round.
     pub fn check_root(&self) -> Result<()> {
-        let h = win::open_dir(&self.root).map_err(|_| Error::RootChanged("the sync folder can't be opened"))?;
+        let h = win::open_dir(&self.root).map_err(root_open_error)?;
         if win::file_id(&h)? != (self.serial, self.root_id) {
             return Err(Error::RootChanged("a different folder is at the sync folder's path"));
         }
         match std::fs::read_to_string(self.engine.join(MARKER)) {
             Ok(s) if s.trim() == self.token => {}
             Ok(_) => return Err(Error::RootChanged("the sync folder's marker belongs to another setup")),
+            Err(e) if win::io_is_busy(&e) => return Err(Error::Busy),
             Err(_) => return Err(Error::RootChanged("the sync folder's marker is missing")),
         }
         if self.on_demand
@@ -1394,7 +1401,10 @@ impl LocalFs {
         let is_dir = item.stamp.is_none();
         let slot_dir = self.engine.join(VERSIONS).join(slot);
         let id = FileId(item.id.0);
-        let h = self.volume.open_for_change(id, is_dir, None).map_err(|_| Error::Changed)?;
+        let h = self
+            .volume
+            .open_for_change(id, is_dir, None)
+            .map_err(|e| if e.is_busy() { e.into() } else { Error::Changed })?;
         let entry = win::stat_handle(&h, id)?.ok_or(Error::Changed)?;
         check_placeholder(&entry, item.stamp, false)?;
         let at = long(&win::final_path(&h)?);
@@ -1641,6 +1651,10 @@ impl LocalFs {
             }
         }
     }
+}
+
+fn root_open_error(error: win::Error) -> Error {
+    if error.is_busy() { Error::Busy } else { Error::RootChanged("the sync folder can't be opened") }
 }
 
 /// Checks an open item against its planned stamp: `None` for a folder,
