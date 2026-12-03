@@ -158,7 +158,8 @@ struct Shared {
     resolved: Option<oneup_ipc::Problem>,
     auto_pause: Option<crate::autopause::Reason>,
     /// Paths to transfer first (`oneup sync-now PATH`), until a round settles.
-    first: Vec<String>,
+    first: Vec<FirstRequest>,
+    first_revision: u64,
     /// The round being carried out, while one is.
     progress: Option<oneup_ipc::Progress>,
     /// What can't sync until the user acts (`crate::unsynced`).
@@ -187,6 +188,13 @@ struct Shared {
     shown: Option<Status>,
     /// The sides paused when that was last told as an event, and why.
     paused_told: (bool, bool, Option<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstRequest {
+    pub path: String,
+    pub retry: bool,
+    revision: u64,
 }
 
 fn code(f: u64) -> String {
@@ -256,6 +264,7 @@ impl Control {
                 resolved: None,
                 auto_pause: None,
                 first: Vec::new(),
+                first_revision: 0,
                 progress: None,
                 unsynced: None,
                 retrying: None,
@@ -372,7 +381,6 @@ impl Control {
             answers: s.answers.clone(),
             pause_local,
             pause_remote,
-            first: s.first.clone(),
             live: Some(Arc::clone(&self.live)),
             net: crate::network::Policy { offline: s.offline, ..s.policy.clone() },
         }
@@ -387,9 +395,25 @@ impl Control {
         self.lock().answers.approve.retain(|c| !codes.contains(c));
     }
 
-    /// The paths asked to go first have been dealt with (a round settled).
-    pub fn clear_first(&self) {
-        self.lock().first.clear();
+    /// Snapshots the paths for this round without consuming later requests.
+    pub fn first_requests(&self) -> Vec<FirstRequest> {
+        self.lock().first.clone()
+    }
+
+    /// A persisted retry deadline consumes the retry request. Keep transfer
+    /// priority until a pass settles. Later revisions stay queued.
+    pub fn acknowledge_first(&self, seen: &[FirstRequest], settled: bool) {
+        if seen.is_empty() {
+            return;
+        }
+        self.lock().first.retain_mut(|request| {
+            if seen.iter().any(|first| first.revision == request.revision) {
+                request.retry = false;
+                !settled
+            } else {
+                true
+            }
+        });
     }
 
     pub fn set_activity(&self, a: Activity) {
@@ -728,8 +752,11 @@ impl Control {
             }
             Call::SyncFirst { path } => {
                 // Bounded: a client can't grow the agent's memory.
-                if !s.first.contains(&path) && s.first.len() < 32 {
-                    s.first.push(path);
+                s.first.retain(|first| first.path != path);
+                if s.first.len() < 32 {
+                    s.first_revision = s.first_revision.wrapping_add(1);
+                    let revision = s.first_revision;
+                    s.first.push(FirstRequest { path, retry: true, revision });
                 }
             }
             Call::Stop => {
@@ -883,6 +910,27 @@ mod tests {
         // The pass finishing afterwards reports nothing more.
         c.record(1, None, &[], None, None);
         assert!(c.take_resolved().is_none());
+    }
+
+    #[test]
+    fn a_targeted_retry_arriving_during_a_pass_stays_queued() {
+        let c = control(None);
+        let request = || Call::SyncFirst { path: "file.txt".into() };
+        c.call(request(), 0).unwrap();
+        let first = c.first_requests();
+        assert_eq!(first[0].path, "file.txt");
+        assert!(first[0].retry);
+        assert_eq!(c.first_requests(), first, "a failed deadline write acknowledges nothing");
+        c.acknowledge_first(&first, false);
+        assert!(!c.first_requests()[0].retry, "a yielded round keeps priority without reissuing the retry");
+        // A repeated request can arrive before the active pass settles.
+        c.call(request(), 1).unwrap();
+        c.acknowledge_first(&first, true);
+        let second = c.first_requests();
+        assert_eq!(second[0].path, "file.txt");
+        assert!(second[0].retry);
+        c.acknowledge_first(&second, true);
+        assert!(c.first_requests().is_empty());
     }
 
     #[test]

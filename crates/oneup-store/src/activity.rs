@@ -137,6 +137,18 @@ impl Ops<'_> {
         self.activity_page(path, None, limit)
     }
 
+    /// The last recorded successful upload or download of this exact path.
+    pub fn activity_last_transfer(&self, path: &str) -> Result<Option<Entry>> {
+        Ok(self
+            .c
+            .prepare_cached(&format!(
+                "SELECT {COLS} FROM activity WHERE path = ?1 AND outcome = ?2
+             AND action IN ('upload', 'download') ORDER BY seq DESC LIMIT 1"
+            ))?
+            .query_row(rusqlite::params![path, Outcome::Done.code()], entry)
+            .optional()?)
+    }
+
     /// A page of retained activity, older than `before` when supplied.
     pub fn activity_page(&self, path: Option<&str>, before: Option<i64>, limit: usize) -> Result<Vec<Entry>> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);

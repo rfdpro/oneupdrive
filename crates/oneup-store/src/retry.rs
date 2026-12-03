@@ -9,8 +9,9 @@
 //!
 //! The record names the operation as it was planned (`version`, which covers
 //! the item's local stamp and cloud eTag). An operation planned differently
-//! (the file changed on either side) isn't held by it, and its first failure
-//! starts over at [`FIRST_MS`]. Success removes the record.
+//! (the file changed on either side) normally starts over at [`FIRST_MS`].
+//! A sharing or database wait follows the same local file across edits.
+//! Success removes the record.
 //!
 //! Bounded by the items failing: records go on success, or [`STALE_MS`] after
 //! their time if the item was never tried again (it went away). Every query
@@ -27,8 +28,9 @@ pub const FIRST_MS: i64 = 60_000;
 pub const MAX_MS: i64 = 3_600_000;
 /// Fallback when Windows misses the connection's return.
 pub const MAX_CONNECTION_MS: i64 = 120_000;
-/// A program can close a file without giving sync a change to observe.
-const MAX_BUSY_MS: i64 = 300_000;
+/// Spread longer probes out so files deferred in the same round don't all
+/// become due at once. A close can be silent, so every wait has a deadline.
+const BUSY_JITTER_MS: i64 = 300_000;
 pub const BUSY_FILE: &str = "file is busy";
 pub const DATABASE_WAIT: &str = "waiting for a consistent database";
 /// How long after its time a record is kept for an item not tried again.
@@ -48,6 +50,17 @@ CREATE INDEX retry_until ON retry(until_ms);
 ";
 pub(crate) const V30_COLUMN: (&str, &str, &str) = ("retry", "connection", "INTEGER NOT NULL DEFAULT 0");
 pub(crate) const MIGRATE_V30: &str = "CREATE INDEX IF NOT EXISTS retry_connection ON retry(item) WHERE connection = 1;";
+pub(crate) const V31_COLUMNS: [(&str, &str, &str); 5] = [
+    ("retry", "busy_target", "TEXT"),
+    ("retry", "busy_place", "TEXT"),
+    ("retry", "busy_destination", "TEXT"),
+    ("retry", "since_ms", "INTEGER"),
+    ("retry", "last_ms", "INTEGER"),
+];
+pub(crate) const MIGRATE_V31: &str = "
+CREATE INDEX IF NOT EXISTS retry_busy_target ON retry(busy_target) WHERE busy_target IS NOT NULL;
+CREATE INDEX IF NOT EXISTS retry_busy_place ON retry(busy_place) WHERE busy_place IS NOT NULL;
+CREATE INDEX IF NOT EXISTS retry_busy_destination ON retry(busy_destination) WHERE busy_destination IS NOT NULL;";
 
 /// The item an operation acts on: a file or folder on this PC, or in OneDrive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +78,22 @@ impl Item<'_> {
     }
 }
 
+/// A local file or the name an incoming item needs in a local folder.
+#[derive(Debug, Clone, Copy)]
+pub enum BusyTarget<'a> {
+    File(LocalId),
+    Place(LocalId, &'a str),
+}
+
+impl BusyTarget<'_> {
+    fn key(self) -> String {
+        match self {
+            Self::File(id) => Item::Local(id).key(),
+            Self::Place(parent, name) => format!("d:{:032x}:{}", parent.0, oneup_sync::fold(name)),
+        }
+    }
+}
+
 /// An item's failures in a row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Retry {
@@ -76,13 +105,23 @@ pub struct Retry {
     /// Why it last failed.
     pub error: String,
     pub connection: bool,
+    pub since_ms: Option<i64>,
+    pub busy_target: Option<String>,
 }
 
 impl Retry {
+    pub fn is_busy(&self) -> bool {
+        matches!(self.error.as_str(), BUSY_FILE | DATABASE_WAIT)
+    }
+
     /// Whether operation `version` waits at `now_ms`: it's the one that
     /// failed, and its time hasn't come.
     pub fn holds(&self, version: &str, now_ms: i64) -> bool {
         self.version == version && self.until_ms > now_ms
+    }
+
+    pub fn holds_target(&self, target: BusyTarget<'_>, now_ms: i64) -> bool {
+        self.until_ms > now_ms && self.busy_target.as_ref().is_some_and(|key| *key == target.key())
     }
 }
 
@@ -104,11 +143,26 @@ fn bounded(error: &str) -> &str {
     &error[..end]
 }
 
+fn busy_wait_ms(failures: u32, item: &str) -> i64 {
+    if failures <= 3 {
+        return wait_ms(failures);
+    }
+    let base = match failures {
+        4 => 15 * 60_000,
+        5 => 30 * 60_000,
+        _ => MAX_MS - BUSY_JITTER_MS,
+    };
+    let hash = item.bytes().fold(0u64, |hash, byte| hash.wrapping_mul(31).wrapping_add(u64::from(byte)));
+    base + (hash % (BUSY_JITTER_MS as u64 + 1)) as i64
+}
+
 impl Ops<'_> {
     pub fn retry_get(&self, item: Item<'_>) -> Result<Option<Retry>> {
         Ok(self
             .c
-            .prepare_cached("SELECT version, failures, until_ms, error, connection FROM retry WHERE item = ?1")?
+            .prepare_cached(
+                "SELECT version, failures, until_ms, error, connection, since_ms, busy_target FROM retry WHERE item = ?1",
+            )?
             .query_row([item.key()], |r| {
                 Ok(Retry {
                     version: r.get(0)?,
@@ -116,6 +170,8 @@ impl Ops<'_> {
                     until_ms: r.get(2)?,
                     error: r.get(3)?,
                     connection: r.get(4)?,
+                    since_ms: r.get(5)?,
+                    busy_target: r.get(6)?,
                 })
             })
             .optional()?)
@@ -133,24 +189,57 @@ impl Ops<'_> {
         connection: bool,
         now_ms: i64,
     ) -> Result<Retry> {
+        self.record_retry(item, version, error, connection, None, now_ms)
+    }
+
+    pub fn retry_busy(
+        &self,
+        item: Item<'_>,
+        version: &str,
+        error: &str,
+        target: Option<BusyTarget<'_>>,
+        now_ms: i64,
+    ) -> Result<Retry> {
+        self.record_retry(item, version, error, false, target, now_ms)
+    }
+
+    fn record_retry(
+        &self,
+        item: Item<'_>,
+        version: &str,
+        error: &str,
+        connection: bool,
+        target: Option<BusyTarget<'_>>,
+        now_ms: i64,
+    ) -> Result<Retry> {
         let busy = matches!(error, BUSY_FILE | DATABASE_WAIT);
-        let failures = match self.retry_get(item)? {
-            Some(r)
-                if r.version == version
-                    && r.connection == connection
-                    && if busy { r.error == error } else { !matches!(r.error.as_str(), BUSY_FILE | DATABASE_WAIT) } =>
-            {
-                r.failures.saturating_add(1)
-            }
-            _ => 1,
+        let busy_target = target.map(BusyTarget::key);
+        let busy_place = match target {
+            Some(BusyTarget::File(id)) => self.local_get(id.0)?.and_then(|row| {
+                let parent = row.parent_id?;
+                Some(BusyTarget::Place(LocalId(parent), &row.name).key())
+            }),
+            Some(place @ BusyTarget::Place(..)) => Some(place.key()),
+            None => None,
         };
-        let wait = wait_ms(failures);
+        let previous = self.retry_get(item)?.filter(|r| {
+            r.connection == connection
+                && if busy {
+                    r.is_busy()
+                        && (r.busy_target.as_ref().zip(busy_target.as_ref()).is_some_and(|(old, new)| old == new)
+                            || (r.version == version && (r.busy_target.is_none() || busy_target.is_none())))
+                } else {
+                    r.version == version && !r.is_busy()
+                }
+        });
+        let failures = previous.as_ref().map_or(1, |r| r.failures.saturating_add(1));
+        let key = item.key();
         let wait = if connection {
-            wait.min(MAX_CONNECTION_MS)
+            wait_ms(failures).min(MAX_CONNECTION_MS)
         } else if busy {
-            wait.min(MAX_BUSY_MS)
+            busy_wait_ms(failures, &key)
         } else {
-            wait
+            wait_ms(failures)
         };
         let r = Retry {
             version: version.to_string(),
@@ -158,14 +247,82 @@ impl Ops<'_> {
             until_ms: now_ms.saturating_add(wait),
             error: bounded(error).to_string(),
             connection,
+            since_ms: busy.then(|| previous.and_then(|r| r.since_ms).unwrap_or(now_ms)),
+            busy_target,
         };
         self.c
             .prepare_cached(
-                "INSERT INTO retry(item, version, failures, until_ms, error, connection) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(item) DO UPDATE SET version = ?2, failures = ?3, until_ms = ?4, error = ?5, connection = ?6",
+                "INSERT INTO retry(item, version, failures, until_ms, error, connection, since_ms, busy_target, last_ms, busy_place)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(item) DO UPDATE SET version = ?2, failures = ?3, until_ms = ?4, error = ?5,
+                     connection = ?6, since_ms = ?7, busy_target = ?8, last_ms = ?9, busy_place = ?10,
+                     busy_destination = NULL",
             )?
-            .execute(rusqlite::params![item.key(), r.version, i64::from(r.failures), r.until_ms, r.error, r.connection])?;
+            .execute(rusqlite::params![
+                key,
+                r.version,
+                i64::from(r.failures),
+                r.until_ms,
+                r.error,
+                r.connection,
+                r.since_ms,
+                r.busy_target,
+                now_ms,
+                busy_place,
+            ])?;
         Ok(r)
+    }
+
+    /// A move can be refused by companion files beside either name.
+    pub fn retry_busy_destination(&self, item: Item<'_>, folder: LocalId, name: &str) -> Result<()> {
+        self.c
+            .prepare_cached("UPDATE retry SET busy_destination = ?2 WHERE item = ?1")?
+            .execute(rusqlite::params![item.key(), BusyTarget::Place(folder, name).key()])?;
+        Ok(())
+    }
+
+    /// A possible release earns an earlier probe. Ignore events from before
+    /// the last attempt and keep at least a minute between automatic probes.
+    pub fn retry_busy_hint(&self, target: BusyTarget<'_>, observed_ms: i64) -> Result<()> {
+        let matches = match target {
+            BusyTarget::File(_) => "busy_target = ?1",
+            BusyTarget::Place(..) => "(busy_place = ?1 OR busy_destination = ?1)",
+        };
+        let advanced = self
+            .c
+            .prepare_cached(&format!(
+                "UPDATE retry SET until_ms = max(?2, last_ms + ?3)
+             WHERE {matches} AND last_ms <= ?2 AND until_ms > max(?2, last_ms + ?3)"
+            ))?
+            .execute(rusqlite::params![target.key(), observed_ms, FIRST_MS])?;
+        if advanced > 0 {
+            let folder = match target {
+                BusyTarget::File(file) => self.local_get(file.0)?.and_then(|row| row.parent_id).map(LocalId),
+                BusyTarget::Place(folder, _) => Some(folder),
+            };
+            if let Some(folder) = folder {
+                self.dirty_mark_local_folder(folder)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn retry_busy_any(&self) -> Result<bool> {
+        Ok(self
+            .c
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM retry WHERE busy_target IS NOT NULL)")?
+            .query_row([], |r| r.get(0))?)
+    }
+
+    /// A targeted check's prerequisite finished. Let the operation it was
+    /// preparing run in the next round without losing its blocker history.
+    pub fn retry_busy_due(&self, item: Item<'_>, now_ms: i64) -> Result<()> {
+        self.c
+            .prepare_cached(
+                "UPDATE retry SET until_ms = min(until_ms, ?2) WHERE item = ?1 AND error IN (?3, ?4) AND until_ms > ?2",
+            )?
+            .execute(rusqlite::params![item.key(), now_ms, BUSY_FILE, DATABASE_WAIT])?;
+        Ok(())
     }
 
     /// The connection returned. The dirty marks still drive ordinary planning.
@@ -214,6 +371,31 @@ mod tests {
     use crate::Store;
 
     #[test]
+    fn busy_hints_only_advance_the_matching_file_and_never_reset_the_wait_history() {
+        let mut store = Store::open_in_memory().unwrap();
+        let remote = RemoteId("cloud-item".into());
+        let item = Item::Remote(&remote);
+        let local = LocalId(77);
+        for at in [0, 60_000, 180_000, 420_000] {
+            store.write(|o| o.retry_busy(item, "plan", DATABASE_WAIT, Some(BusyTarget::File(local)), at)).unwrap();
+        }
+        let before = store.read(|o| o.retry_get(item)).unwrap().unwrap();
+        store.write(|o| o.retry_busy_hint(BusyTarget::File(LocalId(78)), 435_000)).unwrap();
+        store.write(|o| o.retry_busy_hint(BusyTarget::File(local), 419_999)).unwrap();
+        assert_eq!(store.read(|o| o.retry_get(item)).unwrap(), Some(before));
+        store.write(|o| o.retry_busy_hint(BusyTarget::File(local), 435_000)).unwrap();
+        let ready = store.read(|o| o.retry_get(item)).unwrap().unwrap();
+        assert_eq!((ready.until_ms, ready.since_ms, ready.failures), (480_000, Some(0), 4));
+        let again =
+            store.write(|o| o.retry_busy(item, "new plan", BUSY_FILE, Some(BusyTarget::File(local)), 480_000)).unwrap();
+        assert_eq!((again.since_ms, again.failures), (Some(0), 5));
+        let replacement = store
+            .write(|o| o.retry_busy(item, "replacement", BUSY_FILE, Some(BusyTarget::File(LocalId(79))), 600_000))
+            .unwrap();
+        assert_eq!((replacement.since_ms, replacement.failures, replacement.until_ms), (Some(600_000), 1, 660_000));
+    }
+
+    #[test]
     fn the_wait_doubles_from_a_minute_to_an_hour() {
         let waits: Vec<i64> = (1..=9).map(|n| wait_ms(n) / 60_000).collect();
         assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
@@ -241,7 +423,17 @@ mod tests {
         store
             .conn
             .execute_batch(
-                "DROP INDEX retry_connection; ALTER TABLE retry DROP COLUMN connection; PRAGMA user_version = 29;",
+                "DROP INDEX retry_busy_target;
+                 DROP INDEX retry_busy_place;
+                 DROP INDEX retry_busy_destination;
+                 ALTER TABLE retry DROP COLUMN busy_target;
+                 ALTER TABLE retry DROP COLUMN busy_place;
+                 ALTER TABLE retry DROP COLUMN busy_destination;
+                 ALTER TABLE retry DROP COLUMN since_ms;
+                 ALTER TABLE retry DROP COLUMN last_ms;
+                 DROP INDEX retry_connection;
+                 ALTER TABLE retry DROP COLUMN connection;
+                 PRAGMA user_version = 29;",
             )
             .unwrap();
         let item = Item::Local(LocalId(7));
@@ -323,6 +515,9 @@ mod tests {
             "SELECT count(*), min(until_ms) FROM retry WHERE until_ms > ?1",
             "DELETE FROM retry WHERE until_ms < ?1",
             "DELETE FROM retry WHERE item = ?1",
+            "SELECT item FROM retry WHERE busy_target = ?1",
+            "SELECT item FROM retry WHERE busy_place = ?1",
+            "SELECT item FROM retry WHERE busy_place = ?1 OR busy_destination = ?1",
         ];
         let scans = s.tree_scans(&sql.map(String::from)).unwrap();
         assert!(scans.is_empty(), "{scans:?}");

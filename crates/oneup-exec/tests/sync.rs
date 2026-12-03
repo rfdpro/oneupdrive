@@ -9588,6 +9588,39 @@ async fn on_demand_our_own_download_adds_no_open_line() {
     drop(od);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_demand_verifies_another_open_while_activity_is_waiting_to_write() {
+    let cloud = Fake::new();
+    cloud.add("a.txt", Some(b"first"));
+    cloud.add("b.txt", Some(b"second"));
+    let (od, mut s) = on_demand_sync("ondemand-activity-busy", &cloud);
+    s.quiesce().await;
+    let db = PathBuf::from(format!("{}.db", od.path.display()));
+    let (locked, holding) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let writes = tokio::task::spawn_blocking(move || {
+        Store::open(&db, 1024)
+            .unwrap()
+            .write(|o| {
+                o.meta_set("test.activity_lock", "held")?;
+                locked.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(15)).unwrap();
+                Ok(())
+            })
+            .unwrap();
+    });
+    holding.await.unwrap();
+    assert_eq!(app_read(&s.p("a.txt")).as_deref(), Some(&b"first"[..]));
+    assert_eq!(app_read(&s.p("b.txt")).as_deref(), Some(&b"second"[..]));
+    assert_eq!(od.hydrator.accessed.load(std::sync::atomic::Ordering::Relaxed), 2, "idle tracking sees both opens");
+    assert_eq!(od.hydrator.served.load(std::sync::atomic::Ordering::Relaxed), 0, "activity waits for the write lock");
+    release.send(()).unwrap();
+    writes.await.unwrap();
+    od.served(2).await;
+    let log = s.obs.store().read(|o| o.activity_recent(None, 20)).unwrap();
+    assert_eq!(log.iter().filter(|e| e.action == "open").count(), 2, "both opens were recorded");
+}
+
 /// Moved again in OneDrive and not yet known here: the download finds OneDrive
 /// ahead of the Remote tree, which wakes the agent as any other out-of-date
 /// open does. The next round has the news, and the file opens.

@@ -281,6 +281,45 @@ async fn a_vault_pair_with_full_files_syncs_both_ways() {
     drop(p);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vault_access_is_counted_while_its_hydration_hash_waits_to_write() {
+    let mut s = setup();
+    s.refresh().await;
+    let root = RemoteId(s.vault.root.clone());
+    s.vc.upload(&root, "secret.txt", None, 6, &mut &b"secret"[..]).await.unwrap();
+    let mut p = Pair::new("ondemand-busy-hash", s, true);
+    p.quiesce().await;
+    let db = p.db.clone();
+    let (locked, holding) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let write = tokio::task::spawn_blocking(move || {
+        Store::open(&db, 1024)
+            .unwrap()
+            .write(|o| {
+                o.meta_set("test.hash_lock", "held")?;
+                locked.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(15)).unwrap();
+                Ok(())
+            })
+            .unwrap();
+    });
+    holding.await.unwrap();
+    assert_eq!(app_read(&p.p("secret.txt")).unwrap(), b"secret");
+    let hydration = p._hydrator.as_ref().unwrap();
+    use std::sync::atomic::Ordering::Relaxed;
+    assert_eq!(hydration.accessed.load(Relaxed), 1, "the reader has seen the verified bytes");
+    assert_eq!(hydration.served.load(Relaxed), 0, "the hash and activity haven't been recorded");
+    release.send(()).unwrap();
+    write.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while hydration.served.load(Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 /// Option 3 (the default): the vault's files are online-only here, and
 /// decrypted only when a program opens one; a program's edit goes back
 /// encrypted.

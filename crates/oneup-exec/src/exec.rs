@@ -154,6 +154,9 @@ pub enum Skip {
 pub struct Report {
     pub done: Vec<Op>,
     pub skipped: Vec<(Op, Skip)>,
+    /// When a sharing or database refusal was observed, before the other
+    /// operations in its round finished.
+    pub busy_at: std::collections::HashMap<Op, i64>,
     pub failed: Vec<(Op, Failure)>,
     /// Set if the round stopped early: the sync folder failed its identity
     /// check, or the state database failed.
@@ -499,6 +502,7 @@ const NOT_RUN: &str = "not run: the round stopped";
 /// [`Executor::one`]).
 #[derive(Default)]
 struct Notes {
+    busy_at: Option<i64>,
     /// [`Report::kept_instead`].
     kept_instead: bool,
     /// [`Report::copied`].
@@ -553,6 +557,9 @@ fn record(report: &mut Report, op: Op, outcome: Res, notes: Notes) {
         }
         Err(Fail::Skip(s)) => {
             tracing::debug!(reason = ?s, "operation skipped");
+            if matches!(s, Skip::Busy | Skip::Database) {
+                report.busy_at.insert(op.clone(), notes.busy_at.unwrap_or_else(now_ms));
+            }
             if let (Skip::Database, Some(db)) = (s, notes.database) {
                 report.databases.push((op.clone(), db));
             }
@@ -1698,6 +1705,9 @@ impl<C: Cloud> Executor<C> {
         let mut notes = Notes::default();
         let started = std::time::Instant::now();
         let mut outcome = self.one(store, a, &mut notes, may_run).await;
+        if matches!(outcome, Err(Fail::Skip(Skip::Busy | Skip::Database))) {
+            notes.busy_at = Some(now_ms());
+        }
         self.timings.record(stage(a.op()), started);
         if let Some(key) = pending_key(a.op())
             && !matches!(outcome, Err(Fail::Halt(_)))

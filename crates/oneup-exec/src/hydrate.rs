@@ -20,13 +20,17 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use oneup_cfapi::identity::Identity;
 use oneup_cfapi::provider::{self, Cancel, Fetch, Provider};
-use oneup_store::{ActivityEntry, ActivityOutcome, AppFile, AppUse, Store, UseKind};
+use oneup_store::{ActivityEntry, ActivityOutcome, AppFile, AppUse, RemoteRow, Store, UseKind};
 use oneup_sync::{RemoteId, RemotePre};
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::cloud::{Cloud, CloudError, Hashing};
+
+mod bookkeeping;
 
 /// Transfer chunks: a multiple of 4 KiB, as Cloud Files requires.
 const CHUNK: usize = 1 << 20;
@@ -44,6 +48,8 @@ const REFUSED_KEPT: usize = 64;
 pub enum Refusal {
     BadIdentity,
     NotCurrent,
+    StoreBusy,
+    StoreUnavailable,
     Download,
     Mismatch,
 }
@@ -55,8 +61,10 @@ pub struct Hydrator<C> {
     /// device), on the data budget; `None`: as `cloud`.
     ours: Option<C>,
     /// A connection of its own to the state database (the agent's is busy
-    /// with rounds); read for the Remote tree, written for the activity log.
-    store: Mutex<Store>,
+    /// with rounds); reads the Remote tree.
+    store: Arc<AsyncMutex<Store>>,
+    writer: Arc<AsyncMutex<Store>>,
+    bookkeeping: mpsc::Sender<bookkeeping::Record>,
     /// In the data folder, never in the sync folder.
     staging: PathBuf,
     /// The sync folder as Windows names it in callbacks (`\Users\…`,
@@ -74,7 +82,9 @@ pub struct Hydrator<C> {
     pub refused: Mutex<Vec<Refusal>>,
     /// Requests answered and logged so far (for tests: Windows lets the
     /// requester go on before the log is written).
-    pub served: AtomicU64,
+    pub served: Arc<AtomicU64>,
+    /// Verified requests that reached transfer, used for the vault idle timer.
+    pub accessed: AtomicU64,
 }
 
 impl<C: Cloud + 'static> Hydrator<C> {
@@ -110,10 +120,17 @@ impl<C: Cloud + 'static> Hydrator<C> {
                 let _ = std::fs::remove_file(e.path());
             }
         }
+        let writer = store.reopen(1024).map_err(std::io::Error::other)?;
+        let store = Arc::new(AsyncMutex::new(store));
+        let writer = writer.map_or_else(|| Arc::clone(&store), |writer| Arc::new(AsyncMutex::new(writer)));
+        let served = Arc::new(AtomicU64::new(0));
+        let bookkeeping = bookkeeping::start(&rt, Arc::clone(&writer), Arc::clone(&served));
         Ok(Arc::new(Self {
             cloud,
             ours,
-            store: Mutex::new(store),
+            store,
+            writer,
+            bookkeeping,
             staging,
             root: volume_relative(sync_root),
             rt,
@@ -122,7 +139,8 @@ impl<C: Cloud + 'static> Hydrator<C> {
             running: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(0),
             refused: Mutex::new(Vec::new()),
-            served: AtomicU64::new(0),
+            served,
+            accessed: AtomicU64::new(0),
         }))
     }
 
@@ -135,15 +153,13 @@ impl<C: Cloud + 'static> Hydrator<C> {
         // OneUpDrive itself (a file set to always keep on this device): no
         // program used it, and the pass that asked logs what it got.
         let ours = asked_by_us(fetch.process.as_ref(), std::process::id());
-        match self.hydrate(&fetch).await {
+        let outcome = self.hydrate(&fetch).await;
+        let record = match outcome {
             Ok(n) => {
                 let who = fetch.process.as_ref().map(|p| image_name(&p.image)).unwrap_or_default();
                 let file_id = fetch.file_id;
                 fetch.complete();
-                if !ours {
-                    self.log(ActivityOutcome::Done, &path, format!("{n} bytes, opened by {who}"));
-                    self.note_use(file_id, who, n, &path);
-                }
+                (!ours).then(|| self.note_use(file_id, who, n, &path))
             }
             Err(why) => {
                 tracing::debug!(?why, "a hydration was refused");
@@ -160,12 +176,27 @@ impl<C: Cloud + 'static> Hydrator<C> {
                     }
                     refused.push(why);
                 }
-                fetch.fail(provider::NOT_IN_SYNC);
-                self.log_failure(&path, format!("{why:?}"));
+                let status = match why {
+                    Refusal::StoreBusy => provider::IN_USE,
+                    Refusal::StoreUnavailable | Refusal::Download => provider::UNSUCCESSFUL,
+                    _ => provider::NOT_IN_SYNC,
+                };
+                fetch.fail(status);
+                self.log_failure(&path, format!("{why:?}"))
+            }
+        };
+        self.running.lock().unwrap_or_else(|p| p.into_inner()).remove(&key);
+        match record {
+            Some(record) => {
+                if self.bookkeeping.try_send(record).is_err() {
+                    tracing::debug!("hydration activity queue is full or closed");
+                    self.served.fetch_add(1, Relaxed);
+                }
+            }
+            None => {
+                self.served.fetch_add(1, Relaxed);
             }
         }
-        self.running.lock().unwrap_or_else(|p| p.into_inner()).remove(&key);
-        self.served.fetch_add(1, Relaxed);
     }
 
     async fn hydrate(&self, fetch: &Fetch) -> Result<u64, Refusal> {
@@ -173,11 +204,7 @@ impl<C: Cloud + 'static> Hydrator<C> {
         if id.size != fetch.file_size {
             return Err(Refusal::NotCurrent);
         }
-        let current = {
-            let store = self.store.lock().unwrap_or_else(|p| p.into_inner());
-            store.read(|o| o.get_item(&id.item)).map_err(|_| Refusal::NotCurrent)?
-        };
-        let current = current.ok_or(Refusal::NotCurrent)?;
+        let current = self.current_item(&id.item).await?;
         // Size and hash say which content this is. The eTag doesn't: a move or
         // rename gives the item a new one and leaves the placeholder's as it
         // was. What's downloaded must still have this size and hash.
@@ -230,6 +257,9 @@ impl<C: Cloud + 'static> Hydrator<C> {
         file.seek(SeekFrom::Start(0)).map_err(|_| Refusal::Download)?;
         let mut buf = vec![0u8; CHUNK];
         let mut offset = 0i64;
+        // Windows can release a reader during TRANSFER_DATA. Count this
+        // before handing it any bytes or waiting to persist a vault hash.
+        self.accessed.fetch_add(1, Relaxed);
         while offset < id.size {
             let n = file.read(&mut buf).map_err(|_| Refusal::Download)?;
             if n == 0 {
@@ -240,7 +270,7 @@ impl<C: Cloud + 'static> Hydrator<C> {
             fetch.progress(id.size, offset);
         }
         if let Some(mac) = mac {
-            self.note_content(fetch.file_id, id.size, &mac);
+            self.note_content(fetch.file_id, id.size, mac).await;
         }
         Ok(len)
     }
@@ -250,37 +280,33 @@ impl<C: Cloud + 'static> Hydrator<C> {
     /// decrypted copy can be freed again. Hydrating doesn't change the
     /// stamp; a row that no longer has this size gets nothing. Best effort:
     /// without it the copy is only kept longer.
-    fn note_content(&self, file_id: i64, size: i64, mac: &[u8; oneup_hash::HASH_LEN]) {
+    async fn note_content(&self, file_id: i64, size: i64, mac: [u8; oneup_hash::HASH_LEN]) {
         // NTFS's 64-bit file reference, as the Local tree stores it (128-bit).
         let id = u128::from(file_id as u64);
-        let mut store = self.store.lock().unwrap_or_else(|p| p.into_inner());
-        let noted = store.write(|o| match o.local_get(id)? {
-            Some(row) if row.size == size => o.content_mac_put(id, row.size, row.mtime, mac),
-            _ => Ok(()),
-        });
-        if let Err(e) = noted {
-            tracing::debug!(error = %e, "a hydrated file's keyed hash wasn't recorded");
-        }
+        let _ = self
+            .on_connection(&self.writer, move |store| {
+                if let Err(e) = store.write(|o| match o.local_get(id)? {
+                    Some(row) if row.size == size => o.content_mac_put(id, row.size, row.mtime, &mac),
+                    _ => Ok(()),
+                }) {
+                    tracing::debug!(error = %e, "a hydrated file's keyed hash wasn't recorded");
+                }
+            })
+            .await;
     }
 
     /// Remembers that a program used this file (at `path`) now, for the
     /// space policies, and counts it for that program (`app_use`, and the
     /// file in `app_file`).
-    fn note_use(&self, file_id: i64, app: String, bytes: u64, path: &str) {
+    fn note_use(&self, file_id: i64, app: String, bytes: u64, path: &str) -> bookkeeping::Record {
         let now = now_ms();
         // NTFS's 64-bit file reference, as the Local tree stores it (128-bit).
         let id = u128::from(file_id as u64);
         let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
-        let file = AppFile { at_ms: now, app: app.clone(), kind: UseKind::Opened, path: self.relative(path), bytes };
+        let activity = self.activity(ActivityOutcome::Done, path, format!("{bytes} bytes, opened by {app}"), now);
+        let file = AppFile { at_ms: now, app: app.clone(), kind: UseKind::Opened, path: activity.path.clone(), bytes };
         let use_ = AppUse { hour: now / 3_600_000, app, kind: UseKind::Opened, files: 1, bytes };
-        let mut store = self.store.lock().unwrap_or_else(|p| p.into_inner());
-        if let Err(e) = store.write(|o| {
-            o.local_used_set(id, now)?;
-            o.app_use_add(&[use_])?;
-            o.app_files_add(&[file])
-        }) {
-            tracing::debug!(error = %e, "a file's use wasn't recorded");
-        }
+        bookkeeping::Record { activity, usage: Some((id, use_, file)) }
     }
 
     /// A request's path as the log keeps it: relative to the synced
@@ -292,24 +318,57 @@ impl<C: Cloud + 'static> Hydrator<C> {
 
     /// Logs a refusal, unless the same one was logged within the last
     /// [`FAILURE_REPEAT_MS`].
-    fn log_failure(&self, path: &str, detail: String) {
-        let due = self.failures_logged.lock().unwrap_or_else(|p| p.into_inner()).due(path, &detail, now_ms());
-        if due {
-            self.log(ActivityOutcome::Failed, path, detail);
-        }
+    fn log_failure(&self, path: &str, detail: String) -> Option<bookkeeping::Record> {
+        let now = now_ms();
+        let due = self.failures_logged.lock().unwrap_or_else(|p| p.into_inner()).due(path, &detail, now);
+        due.then(|| bookkeeping::Record {
+            activity: self.activity(ActivityOutcome::Failed, path, detail, now),
+            usage: None,
+        })
     }
 
-    fn log(&self, outcome: ActivityOutcome, path: &str, detail: String) {
-        let path = self.relative(path);
-        let e = ActivityEntry { seq: 0, at_ms: now_ms(), outcome, action: "open".into(), path, detail };
-        let mut store = self.store.lock().unwrap_or_else(|p| p.into_inner());
-        if let Err(e) = store.write(|o| o.activity_add(&[e])) {
-            tracing::debug!(error = %e, "a hydration wasn't logged");
-        }
+    fn activity(&self, outcome: ActivityOutcome, path: &str, detail: String, at_ms: i64) -> ActivityEntry {
+        ActivityEntry { seq: 0, at_ms, outcome, action: "open".into(), path: self.relative(path), detail }
     }
 }
 
 impl<C> Hydrator<C> {
+    async fn current_item(&self, item: &str) -> Result<RemoteRow, Refusal> {
+        for delay in [0, 100, 250] {
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            let item = item.to_owned();
+            match self.with_store(move |store| store.try_read_now(|o| o.get_item(&item))).await {
+                Ok(Ok(row)) => return row.ok_or(Refusal::NotCurrent),
+                Ok(Err(error)) if error.is_busy() => {}
+                _ => return Err(Refusal::StoreUnavailable),
+            }
+        }
+        Err(Refusal::StoreBusy)
+    }
+
+    // Even waiting for the shared connection must leave the runtime free.
+    // Only its current owner uses a blocking thread.
+    async fn with_store<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Store) -> T + Send + 'static,
+    ) -> Result<T, tokio::task::JoinError> {
+        self.on_connection(&self.store, work).await
+    }
+
+    async fn on_connection<T: Send + 'static>(
+        &self,
+        connection: &Arc<AsyncMutex<Store>>,
+        work: impl FnOnce(&mut Store) -> T + Send + 'static,
+    ) -> Result<T, tokio::task::JoinError> {
+        let mut store = Arc::clone(connection).lock_owned().await;
+        self.rt
+            .spawn_blocking(move || work(&mut store))
+            .await
+            .inspect_err(|error| tracing::warn!(%error, "hydration database worker did not finish"))
+    }
+
     /// The cloud a request is served through: OneUpDrive's own (a file set
     /// to always stay here) on the data budget, a program's opening not.
     fn cloud_for(&self, ours: bool) -> &C {
@@ -450,25 +509,80 @@ mod tests {
         assert!(f.0.len() <= FAILURES_KEPT);
     }
 
-    /// process (a file set to stay here) the budgeted one, a program
-    /// opening the file the other.
-    #[test]
-    fn our_own_requests_go_on_the_budget_and_programs_opening_files_dont() {
-        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        let h = Hydrator {
+    fn test_hydrator(rt: tokio::runtime::Handle) -> Hydrator<&'static str> {
+        let store = Arc::new(AsyncMutex::new(Store::open_in_memory().unwrap()));
+        Hydrator {
             cloud: "opened",
             ours: Some("budgeted"),
-            store: Mutex::new(Store::open_in_memory().unwrap()),
+            store: Arc::clone(&store),
+            writer: store,
+            bookkeeping: mpsc::channel(1).0,
             staging: PathBuf::new(),
             root: String::new(),
-            rt: rt.handle().clone(),
+            rt,
             on_stale: Box::new(|| {}),
             failures_logged: Mutex::new(RecentFailures::default()),
             running: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(0),
             refused: Mutex::new(Vec::new()),
-            served: AtomicU64::new(0),
+            served: Arc::new(AtomicU64::new(0)),
+            accessed: AtomicU64::new(0),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blocked_hydration_database_leaves_the_runtime_responsive() {
+        let h = test_hydrator(tokio::runtime::Handle::current());
+        let (entered, in_store) = tokio::sync::oneshot::channel();
+        let (resume, blocked) = std::sync::mpsc::channel();
+        let work = tokio::spawn(async move {
+            h.with_store(move |_| {
+                entered.send(()).unwrap();
+                blocked.recv_timeout(std::time::Duration::from_secs(5)).is_ok()
+            })
+            .await
+            .unwrap()
+        });
+        in_store.await.unwrap();
+        let _ = resume.send(());
+        assert!(work.await.unwrap(), "the async runtime stalled until the database work returned");
+    }
+
+    #[tokio::test]
+    async fn a_locked_remote_table_is_busy_and_a_missing_item_is_stale() {
+        // Shared-cache connections let a writer hold a table lock across a
+        // read. The named database lives only for this test.
+        let path = std::path::Path::new("file:oneup-hydration-busy?mode=memory&cache=shared");
+        let h = Hydrator {
+            store: Arc::new(AsyncMutex::new(Store::open(path, 1024).unwrap())),
+            ..test_hydrator(tokio::runtime::Handle::current())
         };
+        let mut writer = Store::open(path, 1024).unwrap();
+        let (locked, holding) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let write = tokio::task::spawn_blocking(move || {
+            writer
+                .write(|o| {
+                    o.clear_remote()?;
+                    locked.send(()).unwrap();
+                    released.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        holding.await.unwrap();
+        let result = h.current_item("item").await;
+        release.send(()).unwrap();
+        write.await.unwrap();
+        assert_eq!(result, Err(Refusal::StoreBusy));
+        assert_eq!(h.current_item("item").await, Err(Refusal::NotCurrent));
+    }
+
+    /// Our own request (a file set to stay here) uses the budgeted cloud.
+    #[test]
+    fn our_own_requests_go_on_the_budget_and_programs_opening_files_dont() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let h = test_hydrator(rt.handle().clone());
         let me = std::process::id();
         let proc = |pid| provider::Process { pid, image: "x.exe".into() };
         assert_eq!(*h.cloud_for(asked_by_us(Some(&proc(me)), me)), "budgeted");

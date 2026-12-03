@@ -121,7 +121,9 @@ When one file or folder can't be synced (OneDrive refuses it, or an error comes 
 
 ### A file is busy
 
-If a file is busy when OneUpDrive needs it, the background agent retries that file after a minute. The same schedule applies when a database is waiting to close or become consistent. The wait doubles up to five minutes while the same operation keeps finding the file busy. Other files can still sync. If the file changes, OneUpDrive can act on the new version sooner. Run `oneup explain PATH` to see when the file is due.
+If a file is busy when OneUpDrive needs it, the background agent tries again after one, two and four minutes. If the same file stays busy, checks spread out up to an hour apart. This also applies to databases waiting to close or become consistent. Other files can still sync.
+
+A close or the release of a database's working file can bring the next check forward. To request a check for one file, run `oneup sync-now PATH`. Run `oneup explain PATH` to see how long the file has waited, when the next check is due, and its last successful transfer if the activity log still has it.
 
 A requested restore stays queued while the kept copy is busy. If a lock prevents OneUpDrive from finishing an interrupted update or reading part of the folder, the agent retries from its saved position.
 
@@ -138,3 +140,5 @@ When the change buffer is half full, OneUpDrive lets active transfers finish and
 
 ## OneUpDrive stopped
 If an error stopped OneUpDrive, the icon's menu says "Stopped: …", the notification says why, and the settings window shows the problem with **Start**. Fix the cause (above), then **Start**. If OneUpDrive stopped without saying why, the end of `oneupd.log` usually does.
+
+**Can't connect** means the tray couldn't get a reply from the sync agent. The tray reconnects automatically when the agent responds. If the message persists, use **Open log** from the tray menu to see what the agent was doing.
