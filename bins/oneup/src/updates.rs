@@ -19,12 +19,14 @@
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::process::{Command, Output, Stdio};
 
 use anyhow::{Context, Result, bail};
 use velopack::bundle::Manifest;
 use velopack::locator::{self, LocationContext};
 use velopack::sources::{GithubSource, UpdateSource};
-use velopack::{Error as VelopackError, UpdateCheck, UpdateInfo, UpdateManager, VelopackAsset, VelopackAssetFeed};
+use velopack::{Error as VelopackError, UpdateCheck, UpdateManager, VelopackAsset, VelopackAssetFeed};
 
 /// The repository releases come from, set when the release is built.
 pub const BUILT_FOR: Option<&str> = option_env!("ONEUP_UPDATE_REPO");
@@ -94,8 +96,14 @@ fn installed_channel() -> Option<String> {
 /// An update downloaded and checked, ready to apply.
 pub struct Ready {
     pub version: String,
-    info: UpdateInfo,
+    asset: Box<VelopackAsset>,
     um: UpdateManager,
+}
+
+impl Ready {
+    fn new(um: UpdateManager, asset: VelopackAsset) -> Self {
+        Self { version: asset.Version.clone(), asset: Box::new(asset), um }
+    }
 }
 
 impl std::fmt::Debug for Ready {
@@ -113,15 +121,18 @@ pub fn check_signal(data_dir: &Path) -> String {
 /// The update manager for this installation; `None` when this isn't an
 /// installed copy or there's nowhere to update from.
 pub fn manager(data_dir: &Path) -> Result<Option<UpdateManager>> {
-    let cfg = crate::config::load_updates(data_dir)?;
+    Ok(manager_for(&crate::config::load_updates(data_dir)?))
+}
+
+fn manager_for(cfg: &crate::config::Updates) -> Option<UpdateManager> {
     let repo = if cfg.repo.is_empty() { BUILT_FOR.unwrap_or_default() } else { cfg.repo.as_str() };
     if repo.is_empty() || url_parts(repo).is_none() {
-        return Ok(None);
+        return None;
     }
-    let previews = previews_wanted(&cfg);
+    let previews = previews_wanted(cfg);
     let source = ChannelFeeds { source: GithubSource::new(repo, None, previews), previews };
     // Fails when this copy wasn't installed (a developer build).
-    Ok(UpdateManager::new(source, None, None).ok())
+    UpdateManager::new(source, None, None).ok()
 }
 
 /// `https://github.com/owner/repo` only.
@@ -131,8 +142,8 @@ fn url_parts(repo: &str) -> Option<(&str, &str)> {
     (!owner.is_empty() && !name.is_empty() && !name.contains('/')).then_some((owner, name))
 }
 
-/// Whether the tray may look for and download an update by itself (the
-/// daily check): not on a metered network, a network with a data budget,
+/// Whether the tray may look for and download an update by itself:
+/// not on a metered network, a network with a data budget,
 /// or while working offline, as for any background transfer. A check the
 /// user asks for always goes.
 pub fn may_download_by_itself(metered: bool, budgeted: bool, offline: bool) -> bool {
@@ -150,20 +161,18 @@ pub fn may_download_by_itself_now(data_dir: &Path) -> bool {
     may_download_by_itself(net.metered, profile.budget_bytes().is_some(), offline)
 }
 
-/// How a download that may be stopped ended ([`run_stoppable`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Ran {
-    /// It ended by itself; whether it succeeded.
-    Finished(bool),
+#[cfg(windows)]
+enum Ran {
+    Finished(Output),
     /// A change made `stop` say no: it was ended.
     Stopped,
 }
 
 /// What [`run_stoppable`] hears: the child ended, or something changed
 /// (the network) that `stop` judges.
-#[derive(Debug)]
-pub enum Heard {
-    Ended(bool),
+#[cfg(windows)]
+enum Heard {
+    Ended(std::io::Result<Output>),
     Changed,
 }
 
@@ -173,23 +182,22 @@ pub enum Heard {
 /// `.partial` file, which its next download clears. Waits on the channel:
 /// nothing is polled.
 #[cfg(windows)]
-pub fn run_stoppable(
-    mut cmd: std::process::Command,
+fn run_stoppable(
+    mut cmd: Command,
     events: std::sync::mpsc::Sender<Heard>,
     heard: std::sync::mpsc::Receiver<Heard>,
     stop: impl Fn() -> bool,
 ) -> std::io::Result<Ran> {
-    let mut child = cmd.spawn()?;
+    let child = cmd.spawn()?;
     let pid = child.id();
     let exe = oneup_sys::processes::image_of(pid);
     std::thread::Builder::new().name("update-download".into()).spawn(move || {
-        let ok = child.wait().is_ok_and(|s| s.success());
-        let _ = events.send(Heard::Ended(ok));
+        let _ = events.send(Heard::Ended(child.wait_with_output()));
     })?;
     let mut stopping = false;
     loop {
         match heard.recv() {
-            Ok(Heard::Ended(ok)) => return Ok(if stopping { Ran::Stopped } else { Ran::Finished(ok) }),
+            Ok(Heard::Ended(output)) => return if stopping { Ok(Ran::Stopped) } else { output.map(Ran::Finished) },
             Ok(Heard::Changed) if !stopping && stop() => {
                 stopping = true;
                 if let Some(exe) = exe.clone() {
@@ -201,6 +209,70 @@ pub fn run_stoppable(
             Err(_) => return Ok(Ran::Stopped),
         }
     }
+}
+
+#[cfg(windows)]
+pub enum AutomaticCheck {
+    /// Network policy blocked or interrupted the check.
+    Deferred,
+    /// The check finished or automatic updates are off or unavailable.
+    Completed(Option<Ready>),
+}
+
+/// Check and download in a child that can be stopped on a network change.
+#[cfg(windows)]
+pub fn check_automatically(dir: &Path) -> Result<AutomaticCheck> {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let cfg = crate::config::load_updates(dir)?;
+    if !cfg.auto {
+        return Ok(AutomaticCheck::Completed(None));
+    }
+    let Some(um) = manager_for(&cfg) else { return Ok(AutomaticCheck::Completed(None)) };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let changes = tx.clone();
+    let _watch = oneup_sys::network::watch(move || drop(changes.send(Heard::Changed))).ok();
+    let stop = || !may_download_by_itself_now(dir);
+    if stop() {
+        return Ok(AutomaticCheck::Deferred);
+    }
+    let mut cmd = Command::new(crate::launch::sibling("oneup.exe")?);
+    cmd.arg("--data-dir")
+        .arg(dir)
+        .args(["updates", "--fetch"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+    let Ran::Finished(output) = run_stoppable(cmd, tx, rx, stop).context("running the update check")? else {
+        return Ok(AutomaticCheck::Deferred);
+    };
+    let current = crate::config::load_updates(dir)?;
+    if current.channel != cfg.channel || current.repo != cfg.repo {
+        return Ok(AutomaticCheck::Deferred);
+    }
+    Ok(AutomaticCheck::Completed(fetched_asset(output)?.map(|asset| Ready::new(um, asset))))
+}
+
+/// `oneup updates --fetch` returns the exact asset checked by the worker.
+#[cfg(windows)]
+pub fn fetch(dir: &Path, output: impl std::io::Write) -> Result<()> {
+    let ready = match manager(dir)? {
+        Some(um) => check(um)?,
+        None => None,
+    };
+    serde_json::to_writer(output, &ready.map(|r| r.asset))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn fetched_asset(output: Output) -> Result<Option<VelopackAsset>> {
+    if !output.status.success() {
+        tracing::debug!(detail = %String::from_utf8_lossy(&output.stderr).trim(), "background update check failed");
+        bail!("background update check failed ({})", output.status);
+    }
+    serde_json::from_slice(&output.stdout).context("reading the update check result")
 }
 
 /// Looks for a newer release; downloads and checks it if there is one.
@@ -217,7 +289,7 @@ pub fn check(um: UpdateManager) -> Result<Option<Ready>> {
         let _ = std::fs::remove_file(&package);
         return Err(e);
     }
-    Ok(Some(Ready { version: info.TargetFullRelease.Version.clone(), info, um }))
+    Ok(Some(Ready::new(um, info.TargetFullRelease)))
 }
 
 /// Where Velopack keeps downloaded packages: `<install>\packages`, next to
@@ -273,7 +345,7 @@ fn copy_oneupd(package: &Path, to: &Path) -> Result<()> {
 /// Applies `ready` and restarts the tray with `args` (this process exits).
 /// The caller stops the agents first.
 pub fn apply(ready: Ready, args: Vec<String>) -> Result<()> {
-    ready.um.apply_updates_and_restart_with_args(&ready.info, args).context("installing the update")?;
+    ready.um.apply_updates_and_restart_with_args(ready.asset.as_ref(), args).context("installing the update")?;
     Ok(())
 }
 
@@ -477,8 +549,6 @@ mod tests {
         assert!(!out.exists());
     }
 
-    /// The daily check holds back like background work: not on a metered
-    /// network, with a data budget, or offline.
     #[test]
     fn a_change_that_says_stop_ends_the_download_at_once() {
         use super::{Heard, Ran, run_stoppable};
@@ -500,13 +570,31 @@ mod tests {
         });
         let ran =
             run_stoppable(slow(), tx, rx, || flips.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 1).unwrap();
-        assert_eq!(ran, Ran::Stopped);
+        assert!(matches!(ran, Ran::Stopped));
         assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
         // Left alone, it finishes by itself.
         let (tx, rx) = std::sync::mpsc::channel();
         let mut quick = std::process::Command::new("cmd");
-        quick.args(["/C", "exit 0"]);
-        assert_eq!(run_stoppable(quick, tx, rx, || true).unwrap(), Ran::Finished(true));
+        quick.args(["/C", "echo null"]).stdout(std::process::Stdio::piped());
+        let Ran::Finished(output) = run_stoppable(quick, tx, rx, || true).unwrap() else {
+            panic!("the worker was stopped without a network change");
+        };
+        assert!(super::fetched_asset(output).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_tray_uses_the_exact_asset_reported_by_a_successful_worker() {
+        use std::os::windows::process::ExitStatusExt as _;
+        use std::process::{ExitStatus, Output};
+
+        let expected = asset("0.2.0-beta.2", "Full", "preview");
+        let output = |status, stdout| Output { status: ExitStatus::from_raw(status), stdout, stderr: Vec::new() };
+        let bytes = serde_json::to_vec(&Some(&expected)).unwrap();
+        let got = super::fetched_asset(output(0, bytes.clone())).unwrap().unwrap();
+        assert_eq!(got.Version, expected.Version);
+        assert_eq!(got.FileName, expected.FileName);
+        assert!(super::fetched_asset(output(1, bytes)).is_err(), "a failed worker can't supply an update");
+        assert!(super::fetched_asset(output(0, Vec::new())).is_err(), "missing output is a failure");
     }
 
     #[test]

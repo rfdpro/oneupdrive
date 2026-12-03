@@ -487,11 +487,11 @@ mod win {
                 Ok(match ready {
                     Some(r) => json!({ "title": format!("Version {} is ready", r.version),
                         "detail": if !told {
-                            "Start OneUpDrive from the Start menu to install it."
+                            oneup_app::t!("Open OneUpDrive from the Start menu, then select Check now again.")
                         } else if auto {
-                            "Installs when sync is idle."
+                            "Installs when sync is idle.".to_string()
                         } else {
-                            "Install it from the OneUpDrive icon's menu."
+                            "Install it from the OneUpDrive icon's menu.".to_string()
                         } }),
                     None => {
                         json!({ "title": "Up to date", "detail": format!("Version {}", env!("CARGO_PKG_VERSION")) })

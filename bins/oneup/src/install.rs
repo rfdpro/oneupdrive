@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 /// otherwise returns at once. The first thing the tray program does.
 pub fn hooks() {
     velopack::VelopackApp::build()
+        // The tray verifies the package and stops the agents before applying it.
+        .set_auto_apply_on_startup(false)
         .on_after_install_fast_callback(|_| installed())
         .on_after_update_fast_callback(|_| installed())
         .on_before_uninstall_fast_callback(|_| uninstalling())

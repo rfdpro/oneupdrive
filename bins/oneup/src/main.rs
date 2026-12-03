@@ -713,7 +713,7 @@ enum Cmd {
         #[arg(long)]
         check: bool,
         /// The tray's automatic download, in a process of its own so a
-        /// change of network can stop it: look and download, nothing else
+        /// change of network can stop it. Reports the verified release.
         #[arg(long, hide = true)]
         fetch: bool,
     },
@@ -1652,9 +1652,9 @@ fn updates_cmd(dir: &Path, auto: Option<bool>, channel: Option<&str>, check: boo
                     "Version {} is downloaded and checked. {}",
                     r.version,
                     if told {
-                        "The OneUpDrive icon installs it."
+                        "The OneUpDrive icon installs it.".to_string()
                     } else {
-                        "Install it from the OneUpDrive icon's menu."
+                        oneup_app::t!("Start OneUpDrive and check again to install it.")
                     }
                 );
             }
@@ -2620,10 +2620,7 @@ async fn run() -> Result<()> {
                 }
             }
         }
-        Cmd::Updates { fetch: true, .. } => {
-            let Some(um) = oneup_app::updates::manager(&data_dir(&cli)?)? else { return Ok(()) };
-            oneup_app::updates::check(um).map(drop)
-        }
+        Cmd::Updates { fetch: true, .. } => oneup_app::updates::fetch(&data_dir(&cli)?, std::io::stdout().lock()),
         Cmd::Updates { auto, channel, check, fetch: false } => {
             updates_cmd(&data_dir(&cli)?, auto.map(Toggle::on), channel.as_deref(), *check)
         }

@@ -2,10 +2,13 @@
 //! session (`Local\`): how the settings window asks the tray to look for
 //! an update now, without either polling.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, HANDLE, WAIT_OBJECT_0};
-use windows::Win32::System::Threading::{CreateEventW, EVENT_MODIFY_STATE, OpenEventW, SetEvent, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateWaitableTimerW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent, SetWaitableTimer,
+    WaitForMultipleObjects, WaitForSingleObject,
+};
 use windows::core::HSTRING;
 
 fn full(name: &str) -> HSTRING {
@@ -32,6 +35,25 @@ impl Signal {
         let ms = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX - 1);
         // SAFETY: our own handle, open until drop.
         unsafe { WaitForSingleObject(self.0, ms) == WAIT_OBJECT_0 }
+    }
+
+    /// Waits for the signal (`true`) or a wall-clock deadline. An expired
+    /// deadline is due on resume without waking the PC from sleep.
+    pub fn wait_until(&self, deadline: SystemTime) -> std::io::Result<bool> {
+        const UNIX_EPOCH_TICKS: u128 = 116_444_736_000_000_000;
+        let since_epoch = deadline.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let ticks = i64::try_from(UNIX_EPOCH_TICKS + since_epoch.as_nanos() / 100).map_err(std::io::Error::other)?;
+        // SAFETY: an unnamed timer with default security, closed when the wait ends.
+        let timer = Signal(unsafe { CreateWaitableTimerW(None, false, None) }.map_err(std::io::Error::other)?);
+        // SAFETY: the timer is open and the deadline lives through the call. No callback.
+        unsafe { SetWaitableTimer(timer.0, &ticks, 0, None, None, false) }.map_err(std::io::Error::other)?;
+        // SAFETY: both handles are valid until the wait returns.
+        let state = unsafe { WaitForMultipleObjects(&[self.0, timer.0], false, INFINITE) };
+        match state.0 - WAIT_OBJECT_0.0 {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => Err(std::io::Error::last_os_error()),
+        }
     }
 }
 
@@ -75,6 +97,10 @@ pub fn present(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, SystemTime};
+
+    use super::Signal;
+
     #[test]
     fn a_raised_signal_wakes_the_waiter_once() {
         let name = format!("OneUpDrive-test-signal-{}", std::process::id());
@@ -84,5 +110,18 @@ mod tests {
         assert!(super::raise(&name).unwrap());
         assert!(s.wait(std::time::Duration::from_secs(5)));
         assert!(!s.wait(std::time::Duration::from_millis(10)), "it resets");
+    }
+
+    #[test]
+    fn a_signal_can_wake_the_waiter_before_a_wall_clock_deadline() {
+        let name = format!("OneUpDrive-test-deadline-{}", std::process::id());
+        let signal = Signal::new(&name).unwrap();
+        assert!(super::raise(&name).unwrap());
+        assert!(signal.wait_until(SystemTime::now() + Duration::from_secs(5)).unwrap());
+        assert!(!signal.wait_until(SystemTime::now() - Duration::from_secs(1)).unwrap());
+
+        let start = std::time::Instant::now();
+        assert!(!signal.wait_until(SystemTime::now() + Duration::from_millis(50)).unwrap());
+        assert!(start.elapsed() >= Duration::from_millis(25));
     }
 }
