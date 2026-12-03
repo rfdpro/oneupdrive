@@ -287,8 +287,8 @@ impl GraphCloud {
     async fn link(&self, id: &str) -> Result<(Option<DownloadInfo>, bool), CloudError> {
         // A file the user opens: its own link, read without waiting
         // behind background transfers for a request permit.
-        if !self.budgeted {
-            let info = self.graph.download_info_for(id, true).await.map_err(map)?;
+        if !self.budgeted || self.graph.holds_scoped_removals() {
+            let info = self.graph.download_info_for(id, !self.budgeted).await.map_err(map)?;
             return Ok((info, false));
         }
         let ids = loop {
@@ -356,6 +356,9 @@ impl GraphCloud {
 
     /// Reads the next coming downloads' links, if [`Links::refill`] says so.
     async fn refill(&self) {
+        if self.graph.holds_scoped_removals() {
+            return;
+        }
         let ids = self.links().refill(Instant::now());
         if !ids.is_empty() {
             self.read_links(Reading { cloud: self, ids }, None).await;
@@ -450,10 +453,14 @@ struct GraphSession<'a> {
     graph: &'a Graph,
     /// Pre-authenticated; never log it.
     url: String,
+    destination: &'a str,
 }
 
 impl Session for GraphSession<'_> {
     async fn put(&self, start: u64, total: u64, bytes: &[u8]) -> oneup_graph::Result<Fragment> {
+        if start + bytes.len() as u64 == total {
+            self.graph.require_organizational_scope(self.destination).await?;
+        }
         self.graph.upload_fragment(&self.url, start, total, bytes).await
     }
     async fn status(&self) -> oneup_graph::Result<Option<u64>> {
@@ -637,6 +644,9 @@ async fn send_from<S: Session>(
         };
         let end_at = start + n as u64;
         let last = end_at == total;
+        if last {
+            src.release();
+        }
         if last && let Some((id, etag)) = replace {
             let now = match s.etag(id).await {
                 Ok(now) => now,
@@ -957,6 +967,7 @@ impl Cloud for GraphCloud {
             oneup_graph::Error::Http(ref error) if error.is_decode() => CloudError::Connection(e.summary()),
             e => map(e),
         })?;
+        self.graph.require_organizational_scope(&pre.id.0).await.map_err(map)?;
         self.timings.record("download: content", started);
         Ok(None)
     }
@@ -989,6 +1000,7 @@ impl Cloud for GraphCloud {
             if read? != buf.len() {
                 return Err(short());
             }
+            src.release();
             let item = self.graph.upload_small(&parent.0, name, replace, &buf).await.map_err(map)?;
             self.timings.record("upload: one request", started);
             item
@@ -1004,12 +1016,17 @@ impl Cloud for GraphCloud {
                 modified_ms,
             };
             let graph = &self.graph;
+            let destination = replace.map_or(parent.0.as_str(), |(id, _)| id);
             let open = || async move {
                 let url = graph.upload_session(&parent.0, name, replace, modified_ms).await.map_err(map)?;
-                Ok((url.clone(), GraphSession { graph, url }))
+                Ok((url.clone(), GraphSession { graph, url, destination }))
             };
-            let item =
-                upload_resuming(&self.kept, key, &self.sizer, src, open, |url| GraphSession { graph, url }).await?;
+            let item = upload_resuming(&self.kept, key, &self.sizer, src, open, |url| GraphSession {
+                graph,
+                url,
+                destination,
+            })
+            .await?;
             self.timings.record("upload: session", started);
             item
         };
@@ -1168,6 +1185,18 @@ impl Cloud for GraphCloud {
     }
 
     async fn batch(&self, ops: &[Meta]) -> Vec<Result<MetaDone, CloudError>> {
+        if self.graph.holds_scoped_removals() {
+            let mut out = Vec::with_capacity(ops.len());
+            for op in ops {
+                let result = match op {
+                    Meta::Mkdir { parent, name } => self.mkdir(parent, name).await.map(MetaDone::Item),
+                    Meta::Move { pre, to, name } => self.move_item(pre, to, name).await.map(MetaDone::Item),
+                    Meta::Delete { pre } => self.delete(pre).await.map(|()| MetaDone::Deleted),
+                };
+                out.push(result);
+            }
+            return out;
+        }
         use oneup_graph::client::{BATCH_MAX, BatchReq};
         let mut out: Vec<Option<Result<MetaDone, CloudError>>> =
             std::iter::repeat_with(|| None).take(ops.len()).collect();
@@ -1325,6 +1354,8 @@ mod tests {
         pauses: Mutex<Vec<u32>>,
         /// Sends counted as retries.
         resent: Mutex<u32>,
+        /// A file source must release only when the last fragment is buffered.
+        released: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     }
 
     fn refused(status: u16) -> oneup_graph::Error {
@@ -1333,6 +1364,9 @@ mod tests {
 
     impl Session for Fake {
         async fn put(&self, start: u64, total: u64, bytes: &[u8]) -> oneup_graph::Result<Fragment> {
+            if let Some(released) = &self.released {
+                assert_eq!(released.load(std::sync::atomic::Ordering::Relaxed), start + bytes.len() as u64 == total,);
+            }
             *self.sends.lock().unwrap() += 1;
             if *self.gone.lock().unwrap() {
                 return Err(refused(404));
@@ -1442,6 +1476,38 @@ mod tests {
         let s = fake();
         send(&s, false, &c).await.unwrap();
         assert_eq!(s.puts.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_last_buffered_fragment_releases_its_file_before_sending() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Watched<'a> {
+            bytes: &'a [u8],
+            released: Arc<AtomicBool>,
+        }
+        impl std::io::Read for Watched<'_> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                assert!(!self.released.load(Ordering::Relaxed));
+                self.bytes.read(out)
+            }
+        }
+        impl Source for Watched<'_> {
+            fn release(&mut self) {
+                self.released.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let content = content();
+        let released = Arc::new(AtomicBool::new(false));
+        let mut source = Watched { bytes: &content, released: Arc::clone(&released) };
+        let session = Fake { released: Some(released), ..fake() };
+        let sizer = Mutex::new(Sizer::new(4 * UNIT));
+        let item =
+            send_session(&session, &sizer, Some(("F", "planned")), content.len() as u64, &mut source).await.unwrap();
+        assert_eq!(item.size, Some(content.len() as i64));
+        assert_eq!(*session.got.lock().unwrap(), content);
     }
 
     #[tokio::test]

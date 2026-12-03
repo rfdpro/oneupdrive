@@ -27,6 +27,10 @@ pub const FIRST_MS: i64 = 60_000;
 pub const MAX_MS: i64 = 3_600_000;
 /// Fallback when Windows misses the connection's return.
 pub const MAX_CONNECTION_MS: i64 = 120_000;
+/// A program can close a file without giving sync a change to observe.
+const MAX_BUSY_MS: i64 = 300_000;
+pub const BUSY_FILE: &str = "file is busy";
+pub const DATABASE_WAIT: &str = "waiting for a consistent database";
 /// How long after its time a record is kept for an item not tried again.
 pub const STALE_MS: i64 = 24 * 3_600_000;
 /// The most of an error message a record keeps (for `oneup explain`).
@@ -129,12 +133,25 @@ impl Ops<'_> {
         connection: bool,
         now_ms: i64,
     ) -> Result<Retry> {
+        let busy = matches!(error, BUSY_FILE | DATABASE_WAIT);
         let failures = match self.retry_get(item)? {
-            Some(r) if r.version == version && r.connection == connection => r.failures.saturating_add(1),
+            Some(r)
+                if r.version == version
+                    && r.connection == connection
+                    && if busy { r.error == error } else { !matches!(r.error.as_str(), BUSY_FILE | DATABASE_WAIT) } =>
+            {
+                r.failures.saturating_add(1)
+            }
             _ => 1,
         };
         let wait = wait_ms(failures);
-        let wait = if connection { wait.min(MAX_CONNECTION_MS) } else { wait };
+        let wait = if connection {
+            wait.min(MAX_CONNECTION_MS)
+        } else if busy {
+            wait.min(MAX_BUSY_MS)
+        } else {
+            wait
+        };
         let r = Retry {
             version: version.to_string(),
             failures,

@@ -76,10 +76,6 @@ const SETTLE: Duration = Duration::from_secs(1);
 /// The least time between two journal wake-ups. Bounds the cost on a busy
 /// disk; changes are never lost meanwhile (the journal keeps them).
 const MIN_WAKE_GAP: Duration = Duration::from_millis(500);
-/// With the program tracker on, the least time between two reads of the
-/// journal: the tracker must ask who wrote a file before the writer closes
-/// it, so it can't wait for the next wake-up.
-const TRACK_GAP: Duration = Duration::from_millis(50);
 /// Lookups of a batch's delete records before the watcher gives up on it.
 const REMEMBER_TRIES: u32 = 3;
 /// Pauses before the journal watcher tries again after reading failed.
@@ -120,6 +116,9 @@ struct Args {
     /// pair it once with `oneup sync <folder> --remote <path>` first)
     #[arg(long)]
     data_dir: PathBuf,
+    /// Use a bound organizational pilot workspace
+    #[arg(long, hide = true)]
+    org_pilot: bool,
     /// App registration client ID [default: the one the test account was signed in with]
     #[arg(long, env = "ONEUP_CLIENT_ID", hide_env_values = true)]
     client_id: Option<String>,
@@ -190,17 +189,19 @@ impl Stop {
 // round runs. Blocking-pool threads (rescans, opening the store) end after
 // 10 s idle.
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() -> Result<()> {
+async fn run_main() -> Result<()> {
     oneup_app::setup::tls();
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "org-view") {
+        let args = oneup_app::org_view::Args::parse_from(std::env::args_os().skip(1));
+        init_tracing("info");
+        return oneup_app::org_view::run(args, org_view_stop()).await;
+    }
     let args = Args::parse();
     let level = match args.verbose {
         0 => "info",
         _ => "debug",
     };
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| level.into()))
-        .with_writer(std::io::stderr)
-        .init();
+    init_tracing(level);
     let dir = args.data_dir.clone();
     let result = run(args).await;
     // Why it stopped, for the tray and the settings window (not when
@@ -216,18 +217,72 @@ async fn main() -> Result<()> {
     result
 }
 
+fn main() -> Result<()> {
+    if cfg!(debug_assertions) || std::env::args_os().any(|arg| arg == "--org-pilot") {
+        // The engine's debug-build future exceeds Windows' default main stack.
+        return std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(run_main)?
+            .join()
+            .unwrap_or_else(|_| anyhow::bail!("The sync agent panicked."));
+    }
+    run_main()
+}
+
+fn init_tracing(level: &str) {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| level.into()))
+        .with_writer(std::io::stderr)
+        .init();
+}
+
+async fn session_ending() -> std::io::Result<&'static str> {
+    use tokio::signal::windows as sig;
+
+    let (mut brk, mut close, mut logoff, mut shutdown) =
+        (sig::ctrl_break()?, sig::ctrl_close()?, sig::ctrl_logoff()?, sig::ctrl_shutdown()?);
+    Ok(tokio::select! {
+        _ = brk.recv() => "Ctrl+Break",
+        _ = close.recv() => "its console was closed",
+        _ = logoff.recv() => "the user is signing out",
+        _ = shutdown.recv() => "Windows is shutting down",
+    })
+}
+
+async fn org_view_stop() -> std::io::Result<()> {
+    let why = tokio::select! {
+        result = tokio::signal::ctrl_c() => { result?; "Ctrl+C" }
+        result = session_ending() => result?,
+    };
+    tracing::info!("Stopping the organizational Explorer view: {why}");
+    Ok(())
+}
+
 /// Set once this agent holds its data folder's lock.
 static LOCKED: AtomicBool = AtomicBool::new(false);
 
 async fn run(args: Args) -> Result<()> {
     // ---- checks that no retry can fix
     let dir = &args.data_dir;
-    setup::require_test_account(dir)?;
+    let pilot = if args.org_pilot {
+        Some(oneup_app::org_pilot::Pilot::open(dir)?)
+    } else {
+        anyhow::ensure!(!oneup_app::org_pilot::is_pilot(dir)?, "Use --org-pilot for the organizational lab pair.");
+        setup::require_test_account(dir)?;
+        None
+    };
     let _lock = DirLock::acquire(dir)?;
+    let work = if pilot.is_none() { oneup_app::organization::read(dir)? } else { None };
+    let _pin = work.as_ref().map(|_| oneup_app::organization::pin_data(dir)).transpose()?;
+    if let Some(pilot) = &pilot {
+        pilot.verify_agent_pair()?;
+    }
     LOCKED.store(true, Relaxed);
     problem::clear_stopped(dir);
     // So Explorer's commands can find this data folder from a file's path.
-    oneup_app::datafolders::record(dir);
+    if pilot.is_none() && work.is_none() {
+        oneup_app::datafolders::record(dir);
+    }
     // A vault pair (oneup_app::vaultpair) syncs only while unlocked.
     let key = if oneup_app::vaultpair::is_vault_dir(dir) {
         if !args.key_stdin {
@@ -237,16 +292,29 @@ async fn run(args: Args) -> Result<()> {
     } else {
         None
     };
-    let http = setup::http()?;
-    let auth = setup::auth(dir, args.client_id.as_deref(), &http)?;
-    if !auth.is_signed_in()? {
-        return Err(oneup_graph::Error::NotSignedIn.into());
-    }
     // How it uses the PC (config.toml [agent]): memory and priority are
     // read once here; the bandwidth caps every round.
     let settings = oneup_app::config::kept(dir, oneup_app::config::load_agent(dir))?;
     // An extra folder pair lists only its own folder (oneup_app::pairs).
-    let graph = Arc::new(oneup_app::pairs::scoped(dir, Graph::new(http, auth, settings.requests()))?);
+    let graph = match (&pilot, &work) {
+        (Some(pilot), _) => pilot.graph(settings.requests()).await?,
+        (None, Some(account)) => {
+            let store = setup::open_store(dir, settings.cache_kib())?;
+            sync::pairing(&store).context("Choose the work sync folder with oneup sync --drive-id.")?;
+            oneup_app::organization::saved_graph(dir, account, &store, settings.requests())?
+        }
+        (None, None) => {
+            let http = setup::http()?;
+            let auth = setup::auth(dir, args.client_id.as_deref(), &http)?;
+            if !auth.is_signed_in()? {
+                return Err(oneup_graph::Error::NotSignedIn.into());
+            }
+            Arc::new(oneup_app::pairs::scoped(dir, Graph::new(http, auth, settings.requests()))?)
+        }
+    };
+    if work.is_some() {
+        oneup_app::datafolders::record(dir);
+    }
     let priority_set = match oneup_sys::priority::set_background(settings.background) {
         Ok(()) => true,
         Err(e) => {
@@ -328,19 +396,10 @@ async fn run(args: Args) -> Result<()> {
     // time for one. Without this, Windows ended it without a word, and a
     // vanished agent left nothing to go on.
     {
-        use tokio::signal::windows as sig;
         let stop = Arc::clone(&stop);
         tokio::spawn(async move {
-            let (Ok(mut brk), Ok(mut close), Ok(mut logoff), Ok(mut shutdown)) =
-                (sig::ctrl_break(), sig::ctrl_close(), sig::ctrl_logoff(), sig::ctrl_shutdown())
-            else {
+            let Ok(why) = session_ending().await else {
                 return;
-            };
-            let why = tokio::select! {
-                _ = brk.recv() => "Ctrl+Break",
-                _ = close.recv() => "its console was closed",
-                _ = logoff.recv() => "the user is signing out",
-                _ = shutdown.recv() => "Windows is shutting down",
             };
             tracing::warn!("Windows asked oneupd to stop: {why}");
             println!("oneupd: stopping: {why}");
@@ -383,7 +442,9 @@ async fn run(args: Args) -> Result<()> {
     }
 
     // Explorer's status flyout, for a folder registered with the shell.
-    let flyout = {
+    let flyout = if pilot.is_some() {
+        None
+    } else {
         let token = setup::open_store(dir, 1024)?.read(|o| o.meta_get("sync.token"))?;
         token.map(|t| tokio::spawn(publish_flyout(dir.clone(), t, Arc::clone(&control), Arc::clone(&graph))))
     };
@@ -399,6 +460,9 @@ async fn run(args: Args) -> Result<()> {
     // the stops when an error restarts the rounds in between. Read from the
     // store by the first attempt, so a restart doesn't forget it either.
     let mut window: Option<SafetyWindow> = None;
+    // An attempt can fail before its next catch-up, leaving unread records
+    // that are already older than the volume journal.
+    let mut journal_watch = None;
     // How good the link is (`oneup_app::link`): outlives an error too.
     let mut link = oneup_app::link::Link::default();
     let mut first_wake = Woke::Start;
@@ -421,6 +485,7 @@ async fn run(args: Args) -> Result<()> {
             memory,
             key.as_ref(),
             &mut window,
+            &mut journal_watch,
             &mut hooks,
             &mut link,
             &mut retry_events,
@@ -438,10 +503,8 @@ async fn run(args: Args) -> Result<()> {
             }
             Err(e) if is_busy(&e) => {
                 tracing::warn!("{e:#}");
-                println!(
-                    "oneupd: the database was busy (another OneUpDrive program held it); trying again in {} s",
-                    BUSY_PAUSE.as_secs()
-                );
+                let what = if state_busy(&e) { "The sync database" } else { "A file or folder needed for sync" };
+                println!("oneupd: {what} is busy. Retrying in {} s.", BUSY_PAUSE.as_secs());
                 stop.sleep(BUSY_PAUSE).await;
                 if stop.requested() {
                     break Ok(());
@@ -593,9 +656,23 @@ fn describe_pause(local: bool, remote: bool) -> &'static str {
     }
 }
 
-/// The database was busy for longer than the store waits: retried soon.
+fn state_busy(e: &anyhow::Error) -> bool {
+    e.chain().filter_map(problem::store_error).any(oneup_store::Error::is_busy)
+}
+
+/// A temporary lock requires another attempt from the saved cursor or intent.
 fn is_busy(e: &anyhow::Error) -> bool {
-    e.chain().any(|c| c.downcast_ref::<oneup_store::Error>().is_some_and(oneup_store::Error::is_busy))
+    use oneup_local::{observe::Error as Observe, scan::Error as Scan};
+    state_busy(e)
+        || e.chain().any(|cause| {
+            cause.is::<oneup_exec::RetryHalt>()
+                || matches!(cause.downcast_ref::<oneup_effects::Error>(), Some(oneup_effects::Error::Busy))
+                || match cause.downcast_ref::<Observe>() {
+                    Some(Observe::Busy) => true,
+                    Some(Observe::Io(e) | Observe::Scan(Scan::Io(e))) => e.is_busy(),
+                    _ => matches!(cause.downcast_ref::<Scan>(), Some(Scan::Io(e)) if e.is_busy()),
+                }
+        })
 }
 
 /// Errors that retrying can't fix: the agent stops and says why.
@@ -643,6 +720,7 @@ async fn agent(
     memory: Memory,
     key: Option<&oneup_vault::key::Masterkey>,
     window: &mut Option<SafetyWindow>,
+    journal_watch: &mut Option<JournalWatch>,
     hooks: &mut oneup_app::hooks::AgentHooks,
     link: &mut oneup_app::link::Link,
     retry_events: &mut watch::Receiver<()>,
@@ -678,7 +756,9 @@ async fn agent(
     if store.read(|o| o.meta_get(KEY_PRESET))?.is_none() {
         anyhow::bail!("no exclusion choice recorded; run `oneup sync` once first");
     }
-    prepare_registration(dir, &store).await;
+    if !oneup_app::org_pilot::is_pilot(dir)? {
+        prepare_registration(dir, &store).await;
+    }
     // What listing skips; each round works it out again from the rules.
     let rules = oneup_app::config::load_rules(dir, &store)?.rule_set()?.pruning();
     let (_, engine) = match key {
@@ -694,17 +774,19 @@ async fn agent(
         oneup_app::vaultlock::mark_unlocked(dir)?;
     }
     let root = store.read(|o| o.local_root())?.context("no local scan")?;
-    let journal = Arc::new(Notify::new());
-    let tracker = oneup_app::apps::Tracker::start(dir, Path::new(&root.path));
-    let busy = Arc::new(Busy::new(oneup_app::config::kept(dir, oneup_app::config::load_agent(dir))?.busy));
+    let identity = (PathBuf::from(&root.path), root.volume_serial, root.root_file_id);
+    if journal_watch.as_ref().is_some_and(|watch| watch.identity != identity) {
+        *journal_watch = None;
+    }
+    let mut settings = oneup_app::config::kept(dir, oneup_app::config::load_agent(dir))?;
+    let watch =
+        journal_watch.get_or_insert_with(|| JournalWatch::start(dir, identity, root.journal, memory, settings.busy));
+    let journal = Arc::clone(&watch.wake);
+    let busy = Arc::clone(&watch.busy);
+    engine.use_journal(Arc::clone(&watch.backlog), Arc::clone(&watch.evidence));
     engine.hold_busy(Arc::clone(&busy));
     engine.back_off();
     engine.publish_events(Arc::clone(&control.events));
-    // The watcher's own connection, to tell synced items' delete records.
-    let deletes = setup::open_store(dir, 1024)
-        .inspect_err(|e| tracing::warn!(error = %e, "deletions during a journal loss will be held"))
-        .ok();
-    watch_journal(PathBuf::from(&root.path), root.journal, &journal, tracker, Arc::clone(&busy), deletes);
     let remote = Arc::new(Notify::new());
     // Files On-Demand: serve the placeholders' content while this attempt
     // runs (files-on-demand.md § Hydration).
@@ -740,7 +822,6 @@ async fn agent(
     // `start_scope`); otherwise what changed, including while nothing ran.
     let mut scope = sync::start_scope(&store)?;
     let mut retry = RETRY_FIRST;
-    let mut settings = oneup_app::config::kept(dir, oneup_app::config::load_agent(dir))?;
     let mut auto_was: Option<autopause::Reason> = None;
     let mut pacer = Pacer::default();
     // What the last pass held for another network (`oneup_app::network`).
@@ -968,7 +1049,8 @@ async fn agent(
                     // time: changes that come meanwhile wait at most one.
                     // Blocking file work: off the runtime's other tasks
                     // (the hydration service, the control pipe).
-                    let more = !control.controls().pause_local
+                    let more = !out.recovered_local
+                        && !control.controls().pause_local
                         && tokio::task::block_in_place(|| engine.convert_leftovers(&mut store, CONVERT_SLICE))?;
                     // Marks a test build put on excluded folders (shelved).
                     if !control.controls().pause_local {
@@ -1032,8 +1114,7 @@ async fn agent(
 
         // ---- wait for something to do
         let (s, w) =
-            wait(store, &engine.pruning(), &journal, &remote, stop, &control.wake, next, &pacer, &mut net_events)
-                .await?;
+            wait(store, &engine, &journal, &remote, stop, &control.wake, next, &pacer, &mut net_events).await?;
         store = s;
         woke = if w == Woke::Timer && continuing { Woke::Continue } else { w };
         let served = opened.as_ref().map_or(0, |h| h.served.load(Relaxed));
@@ -1199,7 +1280,7 @@ async fn watching_auto_pause<T>(
 #[allow(clippy::too_many_arguments)]
 async fn wait(
     mut store: Store,
-    rules: &oneup_rules::ExcludeSet,
+    engine: &sync::Engine,
     journal: &Notify,
     remote: &Notify,
     stop: &Stop,
@@ -1242,7 +1323,7 @@ async fn wait(
         if stop.requested() {
             return Ok((store, Woke::Stop));
         }
-        store = sync::observe(store, rules).await?;
+        store = engine.observe_local(store).await?;
         if pacer.wakes_on(Woke::Local) && store.read(|o| o.dirty_last())? > seen {
             tracing::debug!("change in the synced folder");
             return Ok((store, Woke::Local));
@@ -1255,7 +1336,7 @@ async fn wait(
 /// watched, the agent still works: local changes are then picked up at the
 /// next OneDrive check, which reads the journal too.
 ///
-/// It also hands every written file to the program tracker
+/// It buffers records for the observer and hands written files to the program tracker
 /// (`oneup_app::apps`), if there is one, and keeps the delete records of
 /// synced items (`oneup_local::observe::SeenDeletes`, through `deletes`):
 /// the observer runs between rounds, and on a busy disk the journal can
@@ -1264,13 +1345,16 @@ async fn wait(
 /// journal wraps past it anyway, it goes on from the oldest record kept
 /// (those deletions are held); if reading fails, it tries again after a
 /// pause, from where it was.
+#[allow(clippy::too_many_arguments)]
 fn watch_journal(
-    root: PathBuf,
+    root: (PathBuf, u64),
     start: Option<(u64, i64)>,
     wake: &Arc<Notify>,
     tracker: Option<oneup_app::apps::Tracker>,
     busy: Arc<Busy>,
-    deletes: Option<Store>,
+    state_dir: PathBuf,
+    feed: oneup_local::observe::JournalFeed,
+    evidence: Arc<oneup_local::observe::SeenDeletes>,
 ) {
     // The thread can't be interrupted while blocked in the kernel. It holds
     // only a weak reference, so once the agent is done with `wake` (a stop
@@ -1294,6 +1378,7 @@ fn watch_journal(
         tracing::warn!(error = %e, "can't start the change-journal watcher");
         return;
     }
+    let deletes = watch_deletes(state_dir, Arc::clone(&evidence), alive.clone());
     let spawned = std::thread::Builder::new().name("journal-watch".into()).spawn(move || {
         // Placeholders' attributes as they are (see below); process-wide.
         if let Err(e) = oneup_cfapi::expose_placeholders() {
@@ -1301,7 +1386,7 @@ fn watch_journal(
         }
         // From where the observer is, so nothing between its last read and
         // this thread's start goes unseen; on a retry, from where it was.
-        let watch = Watch { alive, ping, tracker, busy, deletes };
+        let watch = Watch { alive, ping, tracker, busy, deletes, feed, evidence };
         let mut from = start;
         let mut pause = WATCH_RETRY_FIRST;
         loop {
@@ -1325,6 +1410,77 @@ fn watch_journal(
     }
 }
 
+/// Lives across the agent's retry delay for the same verified root.
+struct JournalWatch {
+    identity: (PathBuf, u64, u128),
+    wake: Arc<Notify>,
+    backlog: Arc<oneup_local::observe::JournalPump>,
+    evidence: Arc<oneup_local::observe::SeenDeletes>,
+    busy: Arc<Busy>,
+}
+
+impl JournalWatch {
+    fn start(
+        dir: &Path,
+        identity: (PathBuf, u64, u128),
+        bookmark: Option<(u64, i64)>,
+        memory: Memory,
+        busy: oneup_app::busy::Settings,
+    ) -> Self {
+        use oneup_local::observe::JournalPump;
+        let wake = Arc::new(Notify::new());
+        let (backlog, feed) = JournalPump::live(JournalPump::records_for_cache(memory.cache_kib));
+        let evidence = Arc::new(oneup_local::observe::SeenDeletes::new());
+        let busy = Arc::new(Busy::new(busy));
+        let tracker = oneup_app::apps::Tracker::start(dir, &identity.0);
+        watch_journal(
+            (identity.0.clone(), identity.1),
+            bookmark,
+            &wake,
+            tracker,
+            Arc::clone(&busy),
+            dir.to_path_buf(),
+            feed,
+            Arc::clone(&evidence),
+        );
+        Self { identity, wake, backlog: Arc::new(backlog), evidence, busy }
+    }
+}
+
+type DeleteBatch = (u64, Vec<oneup_ntfs::record::UsnRecord>);
+
+fn watch_deletes(
+    dir: PathBuf,
+    evidence: Arc<oneup_local::observe::SeenDeletes>,
+    alive: std::sync::Weak<Notify>,
+) -> Option<std::sync::mpsc::SyncSender<DeleteBatch>> {
+    // A busy database must not stop the journal reader. If this queue fills,
+    // ordinary replay still sees deletes and a gap still holds missing items.
+    let (send, queued) = std::sync::mpsc::sync_channel::<DeleteBatch>(8);
+    let started = std::thread::Builder::new().name("journal-deletes".into()).spawn(move || {
+        let store = match setup::open_store(&dir, 1024) {
+            Ok(store) => store,
+            Err(error) => {
+                tracing::warn!(%error, "can't look up journal deletions ahead of sync");
+                return;
+            }
+        };
+        while let Ok((id, records)) = queued.recv() {
+            if alive.strong_count() == 0 {
+                return;
+            }
+            Watch::remember(&store, &evidence, id, &records);
+        }
+    });
+    match started {
+        Ok(_) => Some(send),
+        Err(e) => {
+            tracing::warn!(error = %e, "can't start recording deletions ahead of sync");
+            None
+        }
+    }
+}
+
 /// What the journal-watch thread works with (see [`watch_journal`]).
 struct Watch {
     /// Gone once the agent is done with this watcher.
@@ -1332,22 +1488,24 @@ struct Watch {
     ping: std::sync::mpsc::SyncSender<()>,
     tracker: Option<oneup_app::apps::Tracker>,
     busy: Arc<Busy>,
-    deletes: Option<Store>,
+    deletes: Option<std::sync::mpsc::SyncSender<DeleteBatch>>,
+    feed: oneup_local::observe::JournalFeed,
+    evidence: Arc<oneup_local::observe::SeenDeletes>,
 }
 
 impl Watch {
     /// Keeps the synced items' delete records among `records`. The
     /// database can be busy for a moment: tried a few times, then given up
     /// (those deletions are held after a journal loss, as without the log).
-    fn remember(&self, store: &Store, journal_id: u64, records: &[oneup_ntfs::record::UsnRecord]) {
+    fn remember(
+        store: &Store,
+        evidence: &oneup_local::observe::SeenDeletes,
+        journal_id: u64,
+        records: &[oneup_ntfs::record::UsnRecord],
+    ) {
         let mut pause = Duration::from_millis(100);
         for attempt in 1..=REMEMBER_TRIES {
-            match oneup_local::observe::remember_deletes(
-                store,
-                oneup_local::observe::seen_deletes(),
-                journal_id,
-                records,
-            ) {
+            match oneup_local::observe::remember_deletes(store, evidence, journal_id, records) {
                 Ok(_) => return,
                 Err(e) if attempt == REMEMBER_TRIES => {
                     tracing::warn!(error = %e, "delete records could not be looked up; those deletions are held after a journal loss");
@@ -1362,8 +1520,13 @@ impl Watch {
 
     /// Reads the journal from `from` until the agent is done (`Ok`) or
     /// reading fails, keeping `from` at the next record to read.
-    fn tail(&self, root: &Path, from: &mut Option<(u64, i64)>, read_any: &mut bool) -> oneup_ntfs::win::Result<()> {
-        let mut tail = oneup_local::observe::JournalTail::open(root, *from)?;
+    fn tail(
+        &self,
+        root: &(PathBuf, u64),
+        from: &mut Option<(u64, i64)>,
+        read_any: &mut bool,
+    ) -> oneup_local::observe::Result<()> {
+        let mut tail = oneup_local::observe::JournalTail::open_on_volume(&root.0, *from, root.1)?;
         // Records older than this are only read for their deletions: the
         // program tracker and busy files are about writes happening now.
         let live = (tail.position().0, tail.behind().map(|b| tail.position().1 + b)?);
@@ -1373,12 +1536,19 @@ impl Watch {
             if self.alive.strong_count() == 0 {
                 return Ok(());
             }
-            let (journal_id, _) = tail.position();
+            let end = tail.position();
+            let (journal_id, _) = end;
+            self.evidence.capture(journal_id, &read.records);
+            self.feed.publish(&read);
             if read.lost {
                 tracing::info!("the change journal wrapped before it was read; deletions meanwhile are held");
             }
-            if let Some(store) = &self.deletes {
-                self.remember(store, journal_id, &read.records);
+            if let Some(send) = &self.deletes {
+                let records: Vec<_> =
+                    read.records.iter().filter(|r| r.has(oneup_ntfs::record::reason::FILE_DELETE)).cloned().collect();
+                if !records.is_empty() && send.try_send((journal_id, records)).is_err() {
+                    tracing::debug!("delete evidence queue unavailable; relying on journal replay");
+                }
             }
             let (now, wall) = (Instant::now(), std::time::SystemTime::now());
             for r in &read.records {
@@ -1402,13 +1572,8 @@ impl Watch {
                     }
                 }
             }
-            *from = Some(tail.position());
+            *from = Some(end);
             let _ = self.ping.try_send(());
-            // Caught up (less than a buffer waiting): pause. Otherwise read
-            // on, or a burst outruns the reads and the journal wraps past.
-            if tail.behind()? < 64 * 1024 {
-                std::thread::sleep(if self.tracker.is_some() { TRACK_GAP } else { MIN_WAKE_GAP });
-            }
         }
     }
 }
@@ -1690,7 +1855,7 @@ impl NetUse {
         graph: &Graph,
         control: &Control,
     ) -> Result<Option<autopause::Reason>> {
-        self.charge()?;
+        self.ledger.charge_nowait()?;
         let Some((net, profile)) = self.last.clone() else { return Ok(None) };
         Ok(self.settle(&net, &profile, settings, graph, control)?.1)
     }

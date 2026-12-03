@@ -44,7 +44,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavio
 
 pub mod initial;
 pub mod local;
-pub use local::{LOCAL_SCAN_FORMAT, LocalKind, LocalRoot, LocalRow, LocalStats, PutOutcome, Skip};
+pub use local::{KeyOrder, LOCAL_SCAN_FORMAT, LocalKind, LocalRoot, LocalRow, LocalStats, PutOutcome, Skip};
 pub mod synced;
 pub use synced::SyncedStats;
 pub mod dirty;
@@ -53,11 +53,13 @@ pub mod activity;
 pub mod choose;
 pub mod pins;
 pub use choose::Totals;
+pub mod drive_search;
 pub mod dupes;
 pub mod history;
 pub mod retry;
 mod rulefile;
 pub mod search;
+mod share_search;
 pub mod shared;
 pub mod treemap;
 pub mod usage;
@@ -81,6 +83,9 @@ pub enum Error {
     /// refused before anything is committed.
     #[error("a write ahead of an effect outside a durable transaction")]
     NotDurable,
+    /// [`Store::use_ordered_keys`] on a database that holds file IDs already.
+    #[error("file ID keys can only change in an empty Local tree")]
+    KeysInUse,
 }
 
 impl Error {
@@ -137,8 +142,9 @@ const MIGRATE_V2: &str = "ALTER TABLE remote_orphan ADD COLUMN catch_up INTEGER 
 ///   root file ID, `data-safety.md` invariant 4), the rules it was scanned with,
 ///   and the change-journal position taken *before* the scan started, so a
 ///   later observer can replay everything that changed during the scan.
-/// * `local_item`: one row per entry, keyed by the 128-bit file ID
-///   (little-endian BLOB). Folders whose contents were not listed say why in
+/// * `local_item`: one row per entry, keyed by the 128-bit file ID (a
+///   16-byte BLOB, little-endian in sync databases, MFT order in drive
+///   catalogs: [`KeyOrder`]). Folders whose contents were not listed say why in
 ///   `skip` (excluded, unpopulated placeholder, unreadable).
 /// * `local_scan_queue`: folders still to be listed; a scan resumes from it.
 const MIGRATE_V3: &str = "
@@ -350,6 +356,7 @@ pub struct Stats {
 
 pub struct Store {
     conn: Connection,
+    keys: KeyOrder,
 }
 
 /// A lab inventory has the same schema as a sync store but a distinct file type.
@@ -487,6 +494,13 @@ fn table_of<'a>(sql: &'a str, name: &'a str) -> &'a str {
     name
 }
 
+fn space_of(conn: &Connection) -> Result<Space> {
+    let pages =
+        |sql: &str| -> Result<u64> { Ok(u64::try_from(conn.query_row(sql, [], |r| r.get::<_, i64>(0))?).unwrap_or(0)) };
+    let size = pages("PRAGMA page_size")?;
+    Ok(Space { total: pages("PRAGMA page_count")? * size, free: pages("PRAGMA freelist_count")? * size })
+}
+
 /// A read-only connection to the database at `path`, which must exist:
 /// never upgraded, never written.
 fn peek(path: &Path) -> Result<Connection> {
@@ -546,6 +560,13 @@ impl Store {
         Ok(peek(path)?.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).optional()?)
     }
 
+    /// How the pages of the database at `path` are used ([`Store::space`]),
+    /// read as [`Store::peek_meta`] reads: for showing what compacting
+    /// another program's database would free.
+    pub fn peek_space(path: &Path) -> Result<Space> {
+        space_of(&peek(path)?)
+    }
+
     /// Another connection to the same database file, for a reader on
     /// another thread. `None` for an in-memory database, which no other
     /// connection can reach.
@@ -592,7 +613,52 @@ impl Store {
             "CREATE TEMP TABLE IF NOT EXISTS t_sub (id TEXT PRIMARY KEY) WITHOUT ROWID;
              CREATE TEMP TABLE IF NOT EXISTS t_local_sub (id BLOB PRIMARY KEY) WITHOUT ROWID;",
         )?;
-        Ok(Self { conn })
+        let ordered = conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [KEY_ORDER], |r| r.get::<_, String>(0))
+            .optional()?
+            .is_some_and(|v| v == "ordered");
+        Ok(Self { conn, keys: if ordered { KeyOrder::Ordered } else { KeyOrder::Native } })
+    }
+
+    /// How this database writes file IDs.
+    pub fn key_order(&self) -> KeyOrder {
+        self.keys
+    }
+
+    /// Makes this database write file IDs as [`KeyOrder::Ordered`] keys, for
+    /// good. Only an empty Local tree can switch: rows written the other way
+    /// would no longer be found.
+    pub fn use_ordered_keys(&mut self) -> Result<()> {
+        if self.keys == KeyOrder::Ordered {
+            return Ok(());
+        }
+        let rows: i64 = self.conn.query_row(
+            "SELECT (SELECT count(*) FROM local_item) + (SELECT count(*) FROM local_root)",
+            [],
+            |r| r.get(0),
+        )?;
+        if rows != 0 {
+            return Err(Error::KeysInUse);
+        }
+        self.write(|o| o.meta_set(KEY_ORDER, "ordered"))?;
+        self.keys = KeyOrder::Ordered;
+        Ok(())
+    }
+
+    /// Sets this connection's page cache from now on: a scan raises it while
+    /// it fills the tree, then puts it back.
+    pub fn set_cache_kib(&self, cache_kib: u32) -> Result<()> {
+        self.conn.execute_batch(&format!("PRAGMA cache_size = -{cache_kib};"))?;
+        Ok(())
+    }
+
+    /// This connection's page cache, in KiB.
+    pub fn cache_kib(&self) -> Result<u32> {
+        let size: i64 = self.conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
+        let page: i64 = self.conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+        // Negative: KiB; positive: pages.
+        let kib = if size < 0 { -size } else { size * page / 1024 };
+        Ok(u32::try_from(kib).unwrap_or(u32::MAX))
     }
 
     /// Runs `f` in one transaction; commits only if it returns `Ok`.
@@ -608,7 +674,7 @@ impl Store {
     /// before the commit.
     pub fn write<T>(&mut self, f: impl FnOnce(&Ops<'_>) -> Result<T>) -> Result<T> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let out = f(&Ops { c: &tx })?;
+        let out = f(&Ops { c: &tx, keys: self.keys })?;
         commit(tx)?;
         Ok(out)
     }
@@ -620,7 +686,7 @@ impl Store {
         f: impl FnOnce(&Ops<'_>) -> std::result::Result<T, E>,
     ) -> std::result::Result<T, E> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(Error::from)?;
-        let out = f(&Ops { c: &tx })?;
+        let out = f(&Ops { c: &tx, keys: self.keys })?;
         commit(tx)?;
         Ok(out)
     }
@@ -663,10 +729,10 @@ impl Store {
             }
             (Ok(_), Err(e)) => return Ok(Err(Error::from(e).into())),
         };
-        if durable && let Err(e) = (Ops { c: &tx }).count_durable() {
+        if durable && let Err(e) = (Ops { c: &tx, keys: self.keys }).count_durable() {
             return Ok(Err(e.into()));
         }
-        let out = match f(&Ops { c: &tx }) {
+        let out = match f(&Ops { c: &tx, keys: self.keys }) {
             Ok(out) => out,
             Err(e) => return Ok(Err(e)),
         };
@@ -741,11 +807,7 @@ impl Store {
 
     /// How the file's pages are used.
     pub fn space(&self) -> Result<Space> {
-        let pages = |sql: &str| -> Result<u64> {
-            Ok(u64::try_from(self.conn.query_row(sql, [], |r| r.get::<_, i64>(0))?).unwrap_or(0))
-        };
-        let size = pages("PRAGMA page_size")?;
-        Ok(Space { total: pages("PRAGMA page_count")? * size, free: pages("PRAGMA freelist_count")? * size })
+        space_of(&self.conn)
     }
 
     /// Rewrites the database without its free pages, and returns the file's
@@ -781,14 +843,14 @@ impl Store {
     /// of the database, whatever other connections write meanwhile.
     pub fn snapshot<T>(&mut self, f: impl FnOnce(&Ops<'_>) -> Result<T>) -> Result<T> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let out = f(&Ops { c: &tx })?;
+        let out = f(&Ops { c: &tx, keys: self.keys })?;
         tx.rollback()?;
         Ok(out)
     }
 
     /// Read-only access outside an explicit transaction.
     pub fn read<T>(&self, f: impl FnOnce(&Ops<'_>) -> Result<T>) -> Result<T> {
-        f(&Ops { c: &self.conn })
+        f(&Ops { c: &self.conn, keys: self.keys })
     }
 }
 
@@ -796,7 +858,7 @@ impl Store {
 /// the Remote tree always reach the name index ([`search`]) before the
 /// commit, whichever way the transaction was opened.
 fn commit(tx: rusqlite::Transaction<'_>) -> Result<()> {
-    Ops { c: &tx }.search_apply()?;
+    Ops { c: &tx, keys: KeyOrder::Native }.search_apply()?;
     tx.commit()?;
     Ok(())
 }
@@ -938,7 +1000,7 @@ fn settle_v23(tx: &Connection) -> Result<()> {
         tx.execute_batch(&missing(&sql))?;
     }
     if earlier || objects(tx)? != before {
-        Ops { c: tx }.history_stop()?;
+        Ops { c: tx, keys: KeyOrder::Native }.history_stop()?;
     }
     Ok(())
 }
@@ -946,12 +1008,26 @@ fn settle_v23(tx: &Connection) -> Result<()> {
 /// Operations on an open connection or transaction.
 pub struct Ops<'a> {
     c: &'a Connection,
+    /// How this database writes file IDs.
+    keys: KeyOrder,
 }
+
+/// In `meta`: `ordered` once the database writes [`KeyOrder::Ordered`] keys.
+const KEY_ORDER: &str = "store.key_order";
 
 /// In `meta`: the number of durable commits ([`Store::write_durable`]).
 const DURABLE_COMMITS: &str = "store.durable_commits";
 
 pub(crate) const ITEM_COLS: &str = "id, parent_id, name, kind, size, etag, qxh, mtime";
+
+const INCLUDED_FILE_OR_FOLDER_CHILDREN: &str = "FROM remote_item INDEXED BY remote_item_parent
+    WHERE parent_id = ?1 AND kind IN (0, 1) AND is_excluded = 0";
+
+fn remote_children_page_sql(after: bool) -> String {
+    // The parent index on this WITHOUT ROWID table ends with the primary key, id.
+    let range = if after { " AND id > ?3" } else { "" };
+    format!("SELECT {ITEM_COLS} {INCLUDED_FILE_OR_FOLDER_CHILDREN}{range} ORDER BY id LIMIT ?2")
+}
 
 /// Cloud files at least this large are worth copying in OneDrive instead of
 /// uploading when a new local file has the same content (server-side
@@ -1196,6 +1272,17 @@ impl Ops<'_> {
         self.load_subtree(id)?;
         self.note_remote_subtree_deleted()?;
         self.note_gone_subtree()?;
+        self.remove_loaded_remote_rows()
+    }
+
+    /// Removes a subtree from the mirror when the feed lost visibility of it.
+    /// Synced records retain their linkage without deletion or restore evidence.
+    pub fn forget_remote_subtree(&self, id: &str) -> Result<usize> {
+        self.load_subtree(id)?;
+        self.remove_loaded_remote_rows()
+    }
+
+    fn remove_loaded_remote_rows(&self) -> Result<usize> {
         self.c.execute(
             "DELETE FROM remote_pruned WHERE id IN (
                  WITH RECURSIVE ps(id) AS (
@@ -1330,6 +1417,27 @@ impl Ops<'_> {
             Ok((fix_kind(row)?, x))
         })
         .collect()
+    }
+
+    /// Count direct children eligible for [`Ops::remote_children_page`].
+    pub fn remote_child_count(&self, parent_id: &str) -> Result<u64> {
+        let count: i64 = self
+            .c
+            .prepare_cached(&format!("SELECT count(*) {INCLUDED_FILE_OR_FOLDER_CHILDREN}"))?
+            .query_row([parent_id], |row| row.get(0))?;
+        u64::try_from(count).map_err(|_| Error::Corrupt("negative remote child count".into()))
+    }
+
+    /// Up to `limit` included files and folders, ordered by remote ID.
+    /// With `after`, resume strictly after that ID.
+    pub fn remote_children_page(&self, parent_id: &str, after: Option<&str>, limit: usize) -> Result<Vec<RemoteRow>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut st = self.c.prepare_cached(&remote_children_page_sql(after.is_some()))?;
+        let rows = match after {
+            Some(id) => st.query_map(params![parent_id, limit, id], RemoteRow::from_row)?,
+            None => st.query_map(params![parent_id, limit], RemoteRow::from_row)?,
+        };
+        rows.map(|r| fix_kind(r?)).collect()
     }
 
     /// [`Ops::local_children_first`] for a cloud folder (with whether each
@@ -2128,6 +2236,22 @@ mod tests {
             assert!(!plan.iter().any(|step| step.starts_with("SCAN")), "{sql}\n{plan:#?}");
             // SQLite may use the parent prefix of the ASCII-name index too.
             assert!(plan.iter().any(|step| step.contains("(parent_id=?)")), "{sql}\n{plan:#?}");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn remote_children_page_seeks_in_parent_index_order() {
+        let s = Store::open_in_memory().unwrap();
+        for (after, args, seek) in [
+            (false, params!["parent", 20], "parent_id=?"),
+            (true, params!["parent", 20, "child"], "parent_id=? AND id>?"),
+        ] {
+            let sql = remote_children_page_sql(after);
+            let mut plan = s.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let steps: Vec<String> = plan.query_map(args, |r| r.get(3)).unwrap().map(|step| step.unwrap()).collect();
+            assert!(steps.iter().any(|step| step.contains("remote_item_parent") && step.contains(seek)), "{steps:?}");
+            assert!(!steps.iter().any(|step| step.contains("SCAN") || step.contains("TEMP B-TREE")), "{steps:?}");
         }
     }
 

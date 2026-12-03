@@ -15,7 +15,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::Flow;
 use crate::model::{
-    Base, LocalId, LocalNode, NodeKind, ROOT, RemoteId, RemoteNode, Seen, Sid, Trees, fold, local_of, remote_of,
+    Base, LocalId, LocalNode, NodeKind, ROOT, RemoteId, RemoteNode, STAMP_UNKNOWN, Seen, Sid, Trees, fold, local_of,
+    remote_of,
 };
 use crate::op::{HoldReason, Link, LocalPre, Op, RemotePre};
 
@@ -38,7 +39,7 @@ enum LocalChange {
 }
 
 fn local_change(b: &Base, l: &LocalNode) -> LocalChange {
-    if b.local == Some(l.id) && l.size == b.size && l.mtime == b.local_mtime {
+    if b.local == Some(l.id) && l.size == b.size && b.local_mtime != STAMP_UNKNOWN && l.mtime == b.local_mtime {
         LocalChange::Same
     } else if l.hash.is_some() && l.hash == b.hash && l.size == b.size {
         LocalChange::Touched
@@ -545,6 +546,18 @@ fn both<T: Trees + ?Sized>(cx: &mut Ctx<'_, T>, b: &Base, l: LocalNode, r: Remot
         return Ok(());
     }
 
+    if file
+        && b.local_mtime == STAMP_UNKNOWN
+        && b.local == Some(l.id)
+        && b.hash.is_some()
+        && l.size == b.size
+        && l.hash.is_none()
+    {
+        // An upload released its source before OneDrive answered. Hash
+        // before planning another transfer of the same bytes.
+        cx.out.push(Op::Hash(lpre(&l)));
+        return Ok(());
+    }
     // One-way: a file changed in the cloud gets this PC's version back (the
     // cloud's stays in OneDrive's version history).
     if cx.backup && rc {

@@ -36,7 +36,7 @@ impl Graph {
         Ok(item)
     }
 
-    async fn organizational_item(&self, drive_id: &str, item_id: &str) -> Result<DriveItem> {
+    pub(in crate::client) async fn organizational_item(&self, drive_id: &str, item_id: &str) -> Result<DriveItem> {
         self.organizational_endpoint()?;
         let drive = self.discovery_drive_url(drive_id)?;
         let item = discovery_id(item_id)?;

@@ -457,9 +457,9 @@ impl LocalFs {
             match self.volume().open_watched_path(&p) {
                 Ok(w) => src.watch_also(w),
                 Err(e) if e.is_not_found() => {}
-                // Being deleted (SQLite removes the journal at the end of
-                // each transaction: access denied meanwhile), or mapped
-                // for writing: changing under the read.
+                Err(e) if e.is_busy() => return Err(e.into()),
+                // SQLite can delete the rollback journal as a transaction
+                // ends. If Windows can't tell what happened, re-plan.
                 Err(_) => return Err(Error::Changed),
             }
         }

@@ -47,8 +47,14 @@ pub const BUILT_CLIENT_ID: Option<&str> = option_env!("ONEUP_CLIENT_ID");
 /// `client_id`: from `--client-id` / `ONEUP_CLIENT_ID`, if given, else
 /// [`BUILT_CLIENT_ID`].
 pub fn auth(dir: &Path, client_id: Option<&str>, http: &reqwest::Client) -> Result<Arc<Auth>> {
+    if crate::org_pilot::is_pilot(dir)? {
+        bail!("Use oneup org-pilot for the organizational lab pair.");
+    }
     // A vault pair signs in as its main data folder does.
     let dir = &crate::vaultpair::main_dir(dir);
+    if crate::organization::is_work(dir)? {
+        bail!("Use oneup organization to browse work drives and oneup sync to select a work folder.");
+    }
     let test = test_account::load(dir)?;
     let client_id = match (client_id, &test) {
         (Some(c), Some(t)) if c != t.client_id => {

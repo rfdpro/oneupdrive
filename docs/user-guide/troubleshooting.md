@@ -119,12 +119,22 @@ When one file or folder can't be synced (OneDrive refuses it, or an error comes 
 * `oneup explain PATH` says how often that item failed, why, and when it's tried again.
 * `oneup activity PATH` lists each failure.
 
+### A file is busy
+
+If a file is busy when OneUpDrive needs it, the background agent retries that file after a minute. The same schedule applies when a database is waiting to close or become consistent. The wait doubles up to five minutes while the same operation keeps finding the file busy. Other files can still sync. If the file changes, OneUpDrive can act on the new version sooner. Run `oneup explain PATH` to see when the file is due.
+
+A requested restore stays queued while the kept copy is busy. If a lock prevents OneUpDrive from finishing an interrupted update or reading part of the folder, the agent retries from its saved position.
+
 ## Older cloud version could not be verified
 OneUpDrive could not confirm from OneDrive's version history whether an upload replaced another edit. Automatic checks for that older version have stopped; this warning does not mean that the upload is being retried. Review the file's version history on OneDrive and compare any version you need to keep.
 
 ## A folder scan was interrupted
 
-If an update, shutdown or crash interrupts a folder scan, OneUpDrive resumes it when syncing starts again. It finishes the remaining folders before syncing files. Missing files without a recorded deletion wait for your decision.
+If an update, shutdown or crash interrupts a folder scan, OneUpDrive resumes it when syncing starts again if Windows still has the required change records. Otherwise it starts a fresh scan.
+
+OneUpDrive keeps reading Windows change records during long transfers and folder scans. If a burst of activity uses up both the saved records and Windows' history, OneUpDrive needs another scan. If Windows drops records before OneUpDrive can read them, sync waits for recovery and tries again automatically. Missing files without a recorded deletion wait for your decision.
+
+When the change buffer is half full, OneUpDrive lets active transfers finish and applies the buffered changes before starting more. The activity log shows when sync paused to apply local changes.
 
 ## OneUpDrive stopped
 If an error stopped OneUpDrive, the icon's menu says "Stopped: …", the notification says why, and the settings window shows the problem with **Start**. Fix the cause (above), then **Start**. If OneUpDrive stopped without saying why, the end of `oneupd.log` usually does.

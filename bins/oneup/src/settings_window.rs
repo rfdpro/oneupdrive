@@ -9,6 +9,9 @@
 //! memory only while open.
 pub(crate) use win::run;
 
+#[path = "settings_peer.rs"]
+mod settings_peer;
+
 mod win {
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
@@ -22,6 +25,10 @@ mod win {
     use serde_json::{Value, json};
 
     const PAGE: &str = include_str!("settings_ui.html");
+    /// The page's `--shell` colour in each theme: the window shows it while
+    /// WebView2 starts, so the page appears on its own background.
+    const SHELL_LIGHT: [u8; 3] = [0xe9, 0xed, 0xf5];
+    const SHELL_DARK: [u8; 3] = [0x0f, 0x12, 0x1a];
 
     #[derive(Parser)]
     #[command(name = "oneup-settings", version, about = "OneUpDrive settings")]
@@ -53,6 +60,7 @@ mod win {
             webview::focus_existing(&start, &item);
             return Ok(());
         };
+        let _ = oneup_app::search::drives::wake(&dir);
         let rt = Arc::new(
             tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().context("runtime")?,
         );
@@ -70,10 +78,18 @@ mod win {
             .replace("\"{{START_ITEM}}\"", &Value::from(item).to_string().replace('<', "\\u003c"))
             // The language's translations and the regional format (`oneup_app::l10n`).
             .replace("\"{{L10N}}\"", &oneup_app::l10n::current().page_json());
-        let opts =
-            webview::Options { title: "OneUpDrive", width: 1140, height: 760, data_dir: &webdata, html: &page, dark };
+        let opts = webview::Options {
+            title: "OneUpDrive",
+            width: 1140,
+            height: 760,
+            data_dir: &webdata,
+            html: &page,
+            dark,
+            background: if dark { SHELL_DARK } else { SHELL_LIGHT },
+        };
         let mut watching = false;
         let d = dir.clone();
+        let peer = Arc::new(super::settings_peer::Peer::new(&dir));
         webview::run(&opts, move |text, poster| {
             if !watching {
                 watching = true;
@@ -84,7 +100,16 @@ mod win {
             let op = msg.get("op").and_then(Value::as_str).unwrap_or_default().to_string();
             let args = msg.get("args").cloned().unwrap_or(Value::Null);
             let (d, poster) = (d.clone(), poster.clone());
+            let peer = peer.clone();
             rt.spawn(async move {
+                if op.starts_with("peer_") {
+                    let reply = match peer.handle(&op, &args, &poster).await {
+                        Ok(value) => json!({"id": id, "ok": value}),
+                        Err(error) => json!({"id": id, "error": error.to_string()}),
+                    };
+                    poster.post(reply.to_string());
+                    return;
+                }
                 // A request about one root of the Files page (a folder pair
                 // or vault) works on that root's own data folder: `handle`
                 // gets it as `dir`, and must not look `root` up again (a
@@ -265,6 +290,15 @@ mod win {
         args.get(k).and_then(Value::as_str).unwrap_or_default().to_string()
     }
 
+    fn search_mode(args: &Value) -> oneup_app::search::MatchMode {
+        use oneup_app::search::MatchMode;
+        match args["mode"].as_str() {
+            Some("words") => MatchMode::Words,
+            Some("regex") => MatchMode::Regex,
+            _ => MatchMode::Text,
+        }
+    }
+
     async fn handle(dir: &Path, op: &str, args: &Value, poster: &Poster) -> Result<Value> {
         match op {
             "roots" => {
@@ -334,15 +368,15 @@ mod win {
             }
             "search" => {
                 let (d, q, p) = (dir.to_path_buf(), text(args, "q"), poster.clone());
-                let regex = args["regex"].as_bool().unwrap_or_default();
+                let mode = search_mode(args);
                 let folder = args["folder"].as_bool();
-                let limit = oneup_app::search::DEFAULT_LIMIT;
+                let limit =
+                    count(args, "limit", oneup_app::search::DEFAULT_LIMIT).min(oneup_app::search::browse::MAX_RESULTS);
                 let request = args["request"].clone();
                 tokio::task::spawn_blocking(move || -> Result<Value> {
                     use oneup_app::search;
-                    let text = if regex { &q } else { search::pattern(&q)? };
-                    let query = oneup_store::search::NameQuery::new(text, regex)?;
-                    let store = if regex {
+                    let query = search::name_query(&q, mode, true)?;
+                    let store = if matches!(mode, search::MatchMode::Regex) {
                         oneup_app::setup::open_store(&d, 1024)?
                     } else {
                         search::open(&d, |n| {
@@ -364,6 +398,63 @@ mod win {
                 let found = oneup_app::search::find_in_onedrive(dir, &g, &q, limit).await?;
                 Ok(oneup_app::search::to_json(&found))
             }
+            "search_browse" => {
+                let dir = dir.to_path_buf();
+                let mode = search_mode(args);
+                let request = serde_json::from_value(args.clone())?;
+                tokio::task::spawn_blocking(move || oneup_app::search::browse::find(&dir, request, mode)).await?
+            }
+            "search_drives" | "search_shares" => {
+                let shares = op == "search_shares";
+                let dir = dir.to_path_buf();
+                let q = text(args, "q");
+                let words = args["mode"].as_str() == Some("words");
+                let folder = args["folder"].as_bool();
+                let limit = count(args, "limit", oneup_app::search::DEFAULT_LIMIT);
+                tokio::task::spawn_blocking(move || {
+                    if shares {
+                        oneup_app::search::shares::find(&dir, &q, words, folder, limit)
+                    } else {
+                        oneup_app::search::drives::find(&dir, &q, words, folder, limit)
+                    }
+                })
+                .await?
+            }
+            "search_everywhere" => {
+                let (dir, q, poster) = (dir.to_path_buf(), text(args, "q"), poster.clone());
+                let request = args["request"].clone();
+                let words = args["mode"].as_str() == Some("words");
+                let folder = args["folder"].as_bool();
+                let limit = count(args, "limit", oneup_app::search::DEFAULT_LIMIT);
+                tokio::task::spawn_blocking(move || {
+                    oneup_app::search::drives::everywhere(&dir, &q, words, folder, limit, |n| {
+                        poster.post(json!({ "event": "search_build", "items": n, "request": request }).to_string());
+                    })
+                })
+                .await?
+            }
+            "drive_index_status" => {
+                let dir = dir.to_path_buf();
+                tokio::task::spawn_blocking(move || oneup_app::search::drives::status(&dir)).await?
+            }
+            "drive_index_compact" => {
+                let dir = dir.to_path_buf();
+                tokio::task::spawn_blocking(move || oneup_app::search::drives::compact(&dir)).await?
+            }
+            "search_saved" => {
+                let dir = dir.to_path_buf();
+                tokio::task::spawn_blocking(move || Ok(serde_json::to_value(oneup_app::search::saved::list(&dir)?)?))
+                    .await?
+            }
+            "search_save" => {
+                let dir = dir.to_path_buf();
+                let name = text(args, "name");
+                let form = args.get("form").cloned();
+                tokio::task::spawn_blocking(move || {
+                    Ok(serde_json::to_value(oneup_app::search::saved::change(&dir, &name, form)?)?)
+                })
+                .await?
+            }
             "open_in_onedrive" => {
                 let g = oneup_app::search::graph(dir, None)?;
                 oneup_app::search::open_in_onedrive(&g, &text(args, "id")).await?;
@@ -371,11 +462,15 @@ mod win {
             }
             "tree_find" => {
                 let (d, q) = (dir.to_path_buf(), text(args, "q"));
-                let regex = args["regex"].as_bool().unwrap_or_default();
+                let mode = search_mode(args);
                 let folder = args["folder"].as_bool();
+                let limit = count(args, "limit", 100).min(oneup_app::search::browse::MAX_RESULTS);
                 tokio::task::spawn_blocking(move || {
-                    let query = oneup_store::search::NameQuery::new(&q, regex)?;
-                    oneup_app::filetree::find_matching(&d, &query, folder, 100)
+                    let query = oneup_app::search::name_query(&q, mode, false)?;
+                    let mut result = oneup_app::filetree::find_matching(&d, &query, folder, limit + 1)?;
+                    let more = result.len() > limit;
+                    result.truncate(limit);
+                    Ok(json!({ "items": result, "more": more }))
                 })
                 .await?
             }
@@ -392,11 +487,11 @@ mod win {
                 Ok(match ready {
                     Some(r) => json!({ "title": format!("Version {} is ready", r.version),
                         "detail": if !told {
-                            "Start OneUpDrive from the Start menu to install it."
+                            oneup_app::t!("Open OneUpDrive from the Start menu, then select Check now again.")
                         } else if auto {
-                            "Installs when sync is idle."
+                            "Installs when sync is idle.".to_string()
                         } else {
-                            "Install it from the OneUpDrive icon's menu."
+                            "Install it from the OneUpDrive icon's menu.".to_string()
                         } }),
                     None => {
                         json!({ "title": "Up to date", "detail": format!("Version {}", env!("CARGO_PKG_VERSION")) })
@@ -702,6 +797,11 @@ mod win {
                 // Also reading what others share (Folders shared with you).
                 if flag(args, "shared") {
                     a.push("--shared-folders".into());
+                }
+                if flag(args, "work") && !oneup_app::organization::is_work(dir)? {
+                    let tenant: oneup_graph::auth::TenantId = text(args, "tenant").parse()?;
+                    let user: oneup_graph::auth::OrganizationalUserId = text(args, "user").parse()?;
+                    a.extend(["--tenant".into(), tenant.to_string().into(), "--user".into(), user.to_string().into()]);
                 }
                 let out = Value::from(oneup(a).await?);
                 // Agents waiting to try again try now: this sign-in is theirs too.
@@ -1090,6 +1190,16 @@ mod win {
                 }
                 oneup_app::launch::start_agent(dir)?;
                 oneup_app::launch::start_tray_if_wanted(dir);
+                if args["local_drives"].is_boolean() || args["network_shares"].is_boolean() {
+                    settingsapi::save(
+                        dir,
+                        "search",
+                        &json!({
+                            "local_drives": args["local_drives"],
+                            "network_shares": args["network_shares"]
+                        }),
+                    )?;
+                }
                 Ok(Value::from(text))
             }
             "snapshot" => settingsapi::snapshot(dir),
@@ -1117,7 +1227,9 @@ mod win {
                 let section = args.get("section").and_then(Value::as_str).unwrap_or_default();
                 settingsapi::save(dir, section, args.get("value").unwrap_or(&Value::Null))?;
                 // The agent re-reads its settings when nudged.
-                let _ = agent(dir, Call::SyncNow).await;
+                if section != "search" {
+                    let _ = agent(dir, Call::SyncNow).await;
+                }
                 Ok(Value::Null)
             }
             "control" => {
@@ -1439,6 +1551,16 @@ mod win {
     mod tests {
         #![allow(clippy::unwrap_used)]
         use super::*;
+
+        /// The window's colour while WebView2 starts is the page's own, or
+        /// the page would appear with a change of colour.
+        #[test]
+        fn the_window_starts_in_the_pages_shell_colour() {
+            let css = |[r, g, b]: [u8; 3]| format!("--shell: #{r:02x}{g:02x}{b:02x};");
+            let dark = PAGE.find("@media (prefers-color-scheme: dark)").unwrap();
+            assert!(PAGE[..dark].contains(&css(SHELL_LIGHT)), "light --shell changed");
+            assert!(PAGE[dark..].contains(&css(SHELL_DARK)), "dark --shell changed");
+        }
 
         #[test]
         fn recovery_preserves_dates_and_history_ids() {

@@ -5,7 +5,8 @@
 use oneup_graph::{DriveItem, Page};
 use oneup_remote::ingest::{Tally, resolve_local_orphans};
 use oneup_remote::organization::{
-    Blocked, Error, apply_checkpointed_page, apply_delta_page, inspect_file, read_checkpoint,
+    Blocked, Error, apply_checkpointed_page, apply_delta_page, folder_children, inspect_file, inspect_folder,
+    read_checkpoint,
 };
 use oneup_rules::ExcludeSet;
 use oneup_store::{Cursor, CursorState, Store};
@@ -243,6 +244,113 @@ fn inspection_inventory(binding: &str, first: &Page, sealed: &str) -> Store {
 }
 
 #[test]
+fn folder_inspection_is_bound_to_a_completed_inventory_and_scope() {
+    let sibling = r#"{"id":"sibling","name":"Other","folder":{},"parentReference":{"id":"root"}}"#;
+    let entries = [ROOT_ENTRY, FOLDER, NESTED_FOLDER, NESTED_FILE, sibling];
+    let mut pending = inspection_inventory(BINDING, &partial_page(&[]), NEXT_SEAL);
+    assert!(matches!(
+        inspect_folder(&mut pending, BINDING, "root", "root", "root"),
+        Err(Error::Blocked(Blocked::InventoryIncomplete))
+    ));
+    let mut store = inspection_inventory(BINDING, &partial_page(&entries), NEXT_SEAL);
+    assert!(matches!(
+        inspect_folder(&mut store, BINDING, "root", "folder", "folder"),
+        Err(Error::Blocked(Blocked::InventoryIncomplete))
+    ));
+    apply_checkpointed_page(
+        &mut store,
+        &ExcludeSet::none(),
+        BINDING,
+        "root",
+        Some(NEXT_SEAL),
+        FINAL_SEAL,
+        Ok(&page(&[])),
+    )
+    .unwrap();
+
+    for (scope, folder, count) in [("root", "root", 2), ("folder", "folder", 1), ("folder", "nested", 1)] {
+        let info = inspect_folder(&mut store, BINDING, "root", scope, folder).unwrap();
+        assert_eq!(info.sealed_checkpoint, FINAL_SEAL);
+        assert_eq!(info.child_count, count);
+    }
+    for (scope, folder, blocked) in [
+        ("folder", "sibling", Blocked::InventoryFolderOutsideScope),
+        ("folder", "root", Blocked::InventoryFolderOutsideScope),
+        ("nested", "folder", Blocked::InventoryFolderOutsideScope),
+        ("folder", "file", Blocked::InventoryFolderMissing),
+        ("folder", "", Blocked::InventoryFolderMissing),
+        ("missing", "nested", Blocked::InventoryFolderMissing),
+    ] {
+        assert!(matches!(
+            inspect_folder(&mut store, BINDING, "root", scope, folder),
+            Err(Error::Blocked(reason)) if reason == blocked
+        ));
+    }
+    assert_eq!(store.read(|ops| ops.durable_commits()).unwrap(), 2);
+
+    let other_binding = "another-account-and-drive";
+    let mut other = inspection_inventory(other_binding, &page(&[ROOT_ENTRY, FOLDER, NESTED_FOLDER]), NEXT_SEAL);
+    assert!(matches!(
+        inspect_folder(&mut other, BINDING, "root", "folder", "nested"),
+        Err(Error::Blocked(Blocked::BindingMismatch))
+    ));
+    assert!(matches!(
+        inspect_folder(&mut other, other_binding, "wrong-root", "folder", "nested"),
+        Err(Error::Blocked(Blocked::RootMismatch))
+    ));
+    let empty = inspect_folder(&mut other, other_binding, "root", "folder", "nested").unwrap();
+    assert_eq!(empty.sealed_checkpoint, NEXT_SEAL);
+    assert_eq!(empty.child_count, 0);
+    assert!(folder_children(&other, "nested", None, 10).unwrap().is_empty());
+}
+
+#[test]
+fn folder_children_page_a_wide_folder_by_id_and_return_raw_metadata() {
+    const WIDTH: usize = 2_048;
+    const LIMIT: usize = 37;
+    let package = r#"{"id":"package","name":"Notebook","package":{},"parentReference":{"id":"folder"}}"#;
+    let mut wide = page(&[ROOT_ENTRY, FOLDER, NESTED_FOLDER, package, NESTED_FILE]);
+    // Insert out of ID order, with names ordered oppositely and no file hash.
+    for n in (0..WIDTH).rev() {
+        wide.value.push(
+            serde_json::from_value(serde_json::json!({
+                "id": format!("item{n:04}"),
+                "name": format!("{}:Report.txt", WIDTH - n),
+                "size": 42,
+                "eTag": "v1",
+                "file": {},
+                "parentReference": {"id": "folder"}
+            }))
+            .unwrap(),
+        );
+    }
+    let mut store = inspection_inventory(BINDING, &wide, FINAL_SEAL);
+    let count = inspect_folder(&mut store, BINDING, "root", "folder", "folder").unwrap().child_count;
+    assert_eq!(count, (WIDTH + 1) as u64);
+    assert!(folder_children(&store, "folder", None, 0).unwrap().is_empty());
+    let first = folder_children(&store, "folder", None, 1).unwrap();
+    assert_eq!(first[0].name, format!("{WIDTH}:Report.txt"));
+    assert!(first[0].qxh.is_none());
+
+    let mut after = None;
+    let mut seen = 0;
+    loop {
+        let rows = folder_children(&store, "folder", after.as_deref(), LIMIT).unwrap();
+        assert!(rows.len() <= LIMIT);
+        let Some(last) = rows.last() else { break };
+        for row in &rows {
+            let id = if seen < WIDTH { format!("item{seen:04}") } else { "nested".to_owned() };
+            assert_eq!(row.id, id);
+            assert_eq!(row.parent_id.as_deref(), Some("folder"));
+            seen += 1;
+        }
+        after = Some(last.id.clone());
+    }
+    assert_eq!(seen as u64, count);
+    assert_eq!(store.read(|ops| ops.durable_commits()).unwrap(), 1);
+}
+
+#[test]
 fn inspection_returns_only_the_bound_nested_file_version_and_checkpoint() {
     let mut first = inspection_inventory(BINDING, &page(&[ROOT_ENTRY, FOLDER, NESTED_FOLDER, NESTED_FILE]), FINAL_SEAL);
     let other_binding = "another-account-and-drive";
@@ -319,12 +427,20 @@ fn inspection_rejects_damaged_parent_chains_even_above_the_selected_folder() {
             inspect_file(&mut store, BINDING, "root", "folder", "file"),
             Err(Error::Blocked(Blocked::UnresolvedParents))
         ));
+        assert!(matches!(
+            inspect_folder(&mut store, BINDING, "root", "folder", "nested"),
+            Err(Error::Blocked(Blocked::UnresolvedParents))
+        ));
         store.write(|ops| ops.upsert_item(&original, false)).unwrap();
     }
     let folder = store.read(|ops| ops.get_item("folder")).unwrap().unwrap();
     store.write(|ops| ops.upsert_item(&folder, true)).unwrap();
     assert!(matches!(
         inspect_file(&mut store, BINDING, "root", "nested", "file"),
+        Err(Error::Blocked(Blocked::UnresolvedParents))
+    ));
+    assert!(matches!(
+        inspect_folder(&mut store, BINDING, "root", "folder", "folder"),
         Err(Error::Blocked(Blocked::UnresolvedParents))
     ));
 }

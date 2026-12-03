@@ -99,13 +99,64 @@ impl Graph {
     pub async fn drive_root_delta_page(&self, drive_id: &str, next: Option<&str>) -> Result<Page> {
         let drive = self.discovery_drive_url(drive_id)?;
         let first = format!("{drive}/root/delta?$top={PAGE_SIZE}&$select={ITEM_SELECT},remoteItem");
-        let page: InventoryPage = self.discovery_get(&first, next, "drive inventory").await.map_err(inventory_error)?;
-        let first = discovery_url(&first)?;
+        self.drive_delta_at(&first, drive_id, next).await
+    }
+
+    /// Qualifies a folder bookmark and continuation without adopting this route in the sync engine.
+    #[doc(hidden)]
+    pub async fn probe_folder_delta(&self, drive_id: &str, folder: &str, next: Option<&str>) -> Result<Page> {
+        let drive = self.discovery_drive_url(drive_id)?;
+        let folder = discovery_id(folder)?;
+        let first = format!("{drive}/items/{folder}/delta?token=latest");
+        self.drive_delta_at(&first, drive_id, next).await
+    }
+
+    pub(super) async fn pilot_mirror_page(&self, drive: &str, link: &str) -> Result<Page> {
+        let invalid = || Error::Invalid("Invalid organizational pilot mirror address");
+        let url = discovery_url(link)?;
+        if self.organizational_drive_root {
+            let first = format!("{}/root/delta", self.discovery_drive_url(drive)?);
+            if discovery_continuation(&discovery_url(&first)?, link).is_ok() {
+                return self.drive_root_delta_page(drive, Some(link)).await;
+            }
+        }
+        let mut parts = url.path_segments().ok_or_else(invalid)?.rev();
+        let action = parts.next().and_then(decoded_segment).ok_or_else(invalid)?;
+        let id = parts.next().and_then(decoded_segment).ok_or_else(invalid)?;
+        let id = std::str::from_utf8(&id).map_err(|_| invalid())?;
+        let endpoint = match action.as_slice() {
+            b"children" => "children",
+            b"delta" => "delta",
+            action if delta_token_action(action) => "delta",
+            _ => return Err(invalid()),
+        };
+        let drive_url = self.discovery_drive_url(drive)?;
+        let item = discovery_id(id)?;
+        let first = format!("{drive_url}/items/{item}/{endpoint}");
+        self.drive_delta_at(&first, drive, Some(link)).await
+    }
+
+    async fn drive_delta_at(&self, first: &str, drive_id: &str, next: Option<&str>) -> Result<Page> {
+        let page: InventoryPage = self.discovery_get(first, next, "drive inventory").await.map_err(inventory_error)?;
+        let first = discovery_url(first)?;
         for link in page.next_link.iter().chain(&page.delta_link) {
             discovery_continuation(&first, link)?;
         }
         let value = page.value.into_iter().map(|entry| entry.bind(drive_id)).collect::<Result<_>>()?;
         Ok(Page { value, next_link: page.next_link, delta_link: page.delta_link })
+    }
+
+    /// A checked bookmark for future changes to this explicit drive, without listing its contents.
+    pub async fn drive_root_delta_cursor(&self, drive_id: &str) -> Result<String> {
+        let drive = self.discovery_drive_url(drive_id)?;
+        let first = format!("{drive}/root/delta?token=latest");
+        let page: InventoryPage = self.discovery_get(&first, None, "organizational change position").await?;
+        if !page.value.is_empty() || page.next_link.is_some() {
+            return Err(Error::Invalid("Graph returned entries instead of a current change position"));
+        }
+        let link = page.delta_link.ok_or(Error::Invalid("Graph returned no current change position"))?;
+        discovery_continuation(&discovery_url(&first)?, &link)?;
+        Ok(link)
     }
 
     /// Look up a SharePoint site using its Graph site ID.
@@ -217,7 +268,7 @@ fn same_collection(first: &Url, next: &Url) -> bool {
         (Some(action), Some(continued)) => {
             action == continued
                 // driveItem delta can put its token in the function path.
-                || (action == b"delta" && first.clone().next_back() == Some("root") && delta_token_action(&continued))
+                || (action == b"delta" && delta_token_action(&continued))
         }
         _ => false,
     };
@@ -591,6 +642,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn current_drive_bookmark_must_be_empty_and_bound_to_the_requested_drive() {
+        let path = "/drives/d/root/delta?token=latest";
+        let (graph, server) = fixture(|base| {
+            let own = format!("{base}/drives/d/root/delta?token=current");
+            let other = format!("{base}/drives/other/root/delta?token=current");
+            vec![
+                Reply::json(path, json!({"value": [], "@odata.deltaLink": own})),
+                Reply::json(path, json!({"value": [], "@odata.deltaLink": other})),
+                Reply::json(path, json!({"value": [], "@odata.nextLink": own, "@odata.deltaLink": own})),
+                Reply::json(path, json!({"value": [{"id":"entry"}], "@odata.deltaLink": own})),
+            ]
+        })
+        .await;
+        assert!(graph.drive_root_delta_cursor("d").await.unwrap().ends_with("/drives/d/root/delta?token=current"));
+        for _ in 0..3 {
+            assert!(matches!(graph.drive_root_delta_cursor("d").await, Err(Error::Invalid(_))));
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn folder_delta_bookmark_cannot_change_folders_or_resume_at_the_drive_root() {
+        let path = "/drives/d/items/folder/delta?token=latest";
+        let (graph, server) = fixture(|base| {
+            vec![
+                Reply::json(
+                    path,
+                    json!({"value": [], "@odata.deltaLink": format!(
+                        "{base}/drives/d/items/folder/delta(token='current')"
+                    )}),
+                ),
+                Reply::json(
+                    path,
+                    json!({"value": [], "@odata.deltaLink": format!(
+                        "{base}/drives/d/root/delta?token=current"
+                    )}),
+                ),
+            ]
+        })
+        .await;
+        let bookmark = graph.probe_folder_delta("d", "folder", None).await.unwrap().delta_link.unwrap();
+        assert!(matches!(graph.probe_folder_delta("d", "other", Some(&bookmark)).await, Err(Error::Invalid(_))));
+        assert!(matches!(graph.probe_folder_delta("d", "folder", None).await, Err(Error::Invalid(_))));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pilot_mirror_can_only_read_its_addressed_drive() {
+        let (graph, server) = fixture(|base| {
+            vec![Reply::json(
+                format!("/drives/d/items/folder/children?$top={PAGE_SIZE}&$select={ITEM_SELECT},remoteItem"),
+                json!({"value": [], "@odata.nextLink":format!(
+                    "{base}/drives/other/items/folder/children?skiptoken=outside"
+                )}),
+            )]
+        })
+        .await;
+        let graph = graph.organizational_pilot("d", "folder");
+        let valid = graph.children_url("folder");
+        let foreign = valid.replace("/drives/d/", "/drives/other/");
+        assert!(matches!(graph.page(&foreign).await, Err(Error::Invalid(_))));
+        assert!(matches!(graph.page(&valid).await, Err(Error::Invalid(_))));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn root_inventory_preserves_pages_and_stops_on_expiry_or_missing_items() {
         let (graph, server) = fixture(|base| {
             let after = "/drives/b!abc/root/delta(token='page%2B2=')?$select=id";
@@ -814,6 +931,51 @@ mod tests {
         assert_eq!(file.quick_xor_hash(), Some([0; 20]));
         let folder = graph.organizational_folder("b!abc", "folder").await.unwrap();
         assert_eq!(folder.parent_id(), Some("root"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn scoped_writes_and_download_links_refuse_a_descendant_of_a_moved_folder() {
+        let (mut graph, server) = fixture(|_| {
+            (0..2).flat_map(|_| [
+                Reply::json(
+                    format!("/drives/drive/items/file?$select={ITEM_SELECT},remoteItem"),
+                    json!({"id":"file", "file":{}, "eTag":"unchanged", "parentReference":{"id":"parent", "driveId":"drive"}}),
+                ),
+                Reply::json(
+                    format!("/drives/drive/items/parent?$select={ITEM_SELECT},remoteItem"),
+                    json!({"id":"parent", "folder":{}, "parentReference":{"id":"outside", "driveId":"drive"}}),
+                ),
+                Reply::json(
+                    format!("/drives/drive/items/outside?$select={ITEM_SELECT},remoteItem"),
+                            json!({"id":"outside", "folder":{}, "root":{}, "parentReference":{"driveId":"drive"}}),
+                ),
+            ]).collect()
+        }).await;
+        set_office_tenant(&mut graph).await;
+        let graph = graph.organizational_sync("drive", "selected", false);
+        let error =
+            graph.upload_small("parent", "file.txt", Some(("file", "unchanged")), b"fixture").await.unwrap_err();
+        assert_eq!(error.status(), Some(412));
+        assert!(graph.download_info_for("file", true).await.unwrap().is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn whole_drive_sync_reopens_its_validated_delta_cursor() {
+        let (mut graph, server) = fixture(|base| {
+            let resume = format!("{base}/drives/drive/root/delta?token=next");
+            vec![
+                Reply::json(format!("/drives/drive/root?$select={ITEM_SELECT},remoteItem"), json!({"id":"root", "root":{}, "folder":{}})),
+                Reply::json("/drives/drive/root/delta?token=latest", json!({"value":[], "@odata.deltaLink":resume})),
+                Reply::json("/drives/drive/root/delta?token=next", json!({"value":[{"id":"file", "file":{}, "parentReference":{"id":"root", "driveId":"drive"}}], "@odata.deltaLink":resume})),
+            ]
+        }).await;
+        set_office_tenant(&mut graph).await;
+        let graph = graph.organizational_sync("drive", "root", true);
+        assert_eq!(graph.root().await.unwrap().id, "root");
+        let cursor = graph.latest_cursor().await.unwrap();
+        assert_eq!(graph.page(&cursor).await.unwrap().value[0].id, "file");
         server.await.unwrap();
     }
 

@@ -1868,12 +1868,11 @@ fn rewind(w: &mut World, folder: Sid, at: i64, debug: bool) -> (BTreeSet<String>
             all.extend(r.later.iter().map(|(o, _)| o.clone()));
             Job::approve(&all)
         });
-        let ops: Vec<&Op> = r.ops.iter().filter(|o| job.accepts(o)).collect();
         if debug {
+            let approved = r.ops.iter().filter(|op| job.accepts(op)).count();
             eprintln!(
-                "--- rewind: {} steps, {} approved, skipped {:?}, changes {:?}",
+                "--- rewind: {} steps, {approved} approved, skipped {:?}, changes {:?}",
                 r.ops.len(),
-                ops.len(),
                 r.skipped,
                 r.changes
             );
@@ -1881,13 +1880,7 @@ fn rewind(w: &mut World, folder: Sid, at: i64, debug: bool) -> (BTreeSet<String>
                 eprintln!("  {}{op:?}", if job.accepts(op) { "" } else { "(not approved) " });
             }
         }
-        if ops.is_empty() {
-            skipped.extend(r.later.iter().map(|(_, p)| p.trim_start_matches('/').to_string()));
-            sids.extend(r.later.iter().filter_map(|(o, _)| o.subjects().0));
-            return (skipped, sids);
-        }
-        let mut progress = false;
-        let (todo, leave) = job.take(r.ops.clone(), r.paths.clone());
+        let (todo, leave) = job.take(r.ops, r.paths);
         // Left alone (not as approved): reported, as the agent does, with
         // where it is now.
         for (op, path) in &leave {
@@ -1897,6 +1890,12 @@ fn rewind(w: &mut World, folder: Sid, at: i64, debug: bool) -> (BTreeSet<String>
                 skipped.insert(remote_path(w, &id.0));
             }
         }
+        if todo.is_empty() {
+            skipped.extend(r.later.iter().map(|(_, p)| p.trim_start_matches('/').to_string()));
+            sids.extend(r.later.iter().filter_map(|(o, _)| o.subjects().0));
+            return (skipped, sids);
+        }
+        let mut progress = false;
         for (op, path) in &todo {
             if w.apply_logged(op) {
                 job.ran(op, mark_now(w, op));

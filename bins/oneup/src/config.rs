@@ -488,6 +488,23 @@ fn put_section(
 /// folder was first scanned or synced (stored in the database) is the
 /// starting point, so existing data folders keep what they had.
 pub fn load_rules(data_dir: &Path, store: &Store) -> Result<Rules> {
+    load_rules_with(data_dir, || Ok(store.read(|o| o.meta_get(KEY_PRESET))?))
+}
+
+/// [`load_rules`] for another program than the agent (the drive index
+/// worker): the database is only read, never opened as a store, which would
+/// upgrade it under an agent of another version.
+pub fn load_rules_peeked(data_dir: &Path) -> Result<Rules> {
+    let db = data_dir.join("state.db");
+    load_rules_with(data_dir, || {
+        if !db.try_exists()? {
+            return Ok(None);
+        }
+        Ok(Store::peek_meta(&db, KEY_PRESET)?)
+    })
+}
+
+fn load_rules_with(data_dir: &Path, preset: impl Fn() -> Result<Option<String>>) -> Result<Rules> {
     let doc = read_doc(data_dir)?;
     let rules_table = doc.as_ref().map(|d| section(d, "rules")).transpose()?.flatten();
     let listed = match rules_table {
@@ -510,7 +527,7 @@ pub fn load_rules(data_dir: &Path, store: &Store) -> Result<Rules> {
         None => Vec::new(),
     };
     let stored = || -> Result<Vec<String>> {
-        Ok(match store.read(|o| o.meta_get(KEY_PRESET))?.as_deref() {
+        Ok(match preset()?.as_deref() {
             Some("dev") => vec!["dev".to_string()],
             _ => Vec::new(),
         })
@@ -986,6 +1003,9 @@ pub struct Search {
     /// The key combination that opens search from anywhere (`Ctrl+Alt+F`);
     /// empty: none.
     pub hotkey: String,
+    pub local_drives: bool,
+    pub network_shares: bool,
+    pub index_paused: bool,
 }
 
 pub fn load_search(data_dir: &Path) -> Result<Search> {
@@ -1002,6 +1022,15 @@ pub fn load_search(data_dir: &Path) -> Result<Search> {
         }
         s.hotkey = h.to_string();
     }
+    if let Some(v) = t.get("local_drives") {
+        s.local_drives = v.as_bool().context("search.local_drives must be true or false")?;
+    }
+    if let Some(v) = t.get("network_shares") {
+        s.network_shares = v.as_bool().context("search.network_shares must be true or false")?;
+    }
+    if let Some(v) = t.get("index_paused") {
+        s.index_paused = v.as_bool().context("search.index_paused must be true or false")?;
+    }
     Ok(s)
 }
 
@@ -1012,7 +1041,13 @@ pub fn save_search(data_dir: &Path, s: &Search) -> Result<()> {
         "# Search: onedrive = true also asks OneDrive to search inside files (sends the search text to Microsoft);
          # hotkey = \"Ctrl+Alt+F\" opens search from anywhere (\"\" for none).
 ",
-        vec![("onedrive", value(s.onedrive)), ("hotkey", value(s.hotkey.as_str()))],
+        vec![
+            ("onedrive", value(s.onedrive)),
+            ("hotkey", value(s.hotkey.as_str())),
+            ("local_drives", value(s.local_drives)),
+            ("network_shares", value(s.network_shares)),
+            ("index_paused", value(s.index_paused)),
+        ],
     )
 }
 

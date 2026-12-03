@@ -29,13 +29,17 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use windows::Win32::Foundation::{HANDLE, NTSTATUS};
+use windows::Win32::Foundation::{ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT, HANDLE, NTSTATUS};
 use windows::Win32::Storage::CloudFilters::*;
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO};
 use windows::Win32::System::CorrelationVector::CORRELATION_VECTOR;
 use windows::core::{GUID, HSTRING, PCWSTR};
 
 pub use crate::PROVIDER_NAME;
+
+mod population;
+pub use population::FetchPlaceholders;
+
 const PROVIDER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// OneUpDrive's provider ID (stable; not the spike's).
 const PROVIDER_ID: GUID = GUID::from_u128(0x1b8e_4c55_0d7a_4f0e_9a31_6c2d_8e74_b5a9);
@@ -84,6 +88,12 @@ pub fn register(root: &Path, identity: &[u8]) -> Result<()> {
     register_as(root, PROVIDER_NAME, PROVIDER_ID.to_u128(), identity, true)
 }
 
+/// Registers a root whose immediate children, and those of its lazy
+/// subdirectories, are supplied on first access by [`connect_with_population`].
+pub fn register_on_demand(root: &Path, identity: &[u8]) -> Result<()> {
+    register_with_policy(root, PROVIDER_NAME, PROVIDER_ID, identity, CF_POPULATION_POLICY_FULL, CF_REGISTER_FLAG_NONE)
+}
+
 /// Registers `root` as another provider would. Tests use it to stand in for
 /// the OneDrive app, to measure what its unlinking leaves behind
 /// (`files-on-demand.md` § Migration). `full`: folders are
@@ -91,6 +101,24 @@ pub fn register(root: &Path, identity: &[u8]) -> Result<()> {
 /// OneDrive app's are.
 #[doc(hidden)]
 pub fn register_as(root: &Path, provider_name: &str, provider_id: u128, identity: &[u8], full: bool) -> Result<()> {
+    register_with_policy(
+        root,
+        provider_name,
+        GUID::from_u128(provider_id),
+        identity,
+        if full { CF_POPULATION_POLICY_ALWAYS_FULL } else { CF_POPULATION_POLICY_PARTIAL },
+        CF_REGISTER_FLAG_DISABLE_ON_DEMAND_POPULATION_ON_ROOT,
+    )
+}
+
+fn register_with_policy(
+    root: &Path,
+    provider_name: &str,
+    provider_id: GUID,
+    identity: &[u8],
+    population: CF_POPULATION_POLICY_PRIMARY,
+    flags: CF_REGISTER_FLAGS,
+) -> Result<()> {
     let name = HSTRING::from(provider_name);
     let version = HSTRING::from(PROVIDER_VERSION);
     let reg = CF_SYNC_REGISTRATION {
@@ -101,7 +129,7 @@ pub fn register_as(root: &Path, provider_name: &str, provider_id: u128, identity
         SyncRootIdentityLength: identity.len() as u32,
         FileIdentity: std::ptr::null(),
         FileIdentityLength: 0,
-        ProviderId: GUID::from_u128(provider_id),
+        ProviderId: provider_id,
     };
     let policies = CF_SYNC_POLICIES {
         StructSize: size_of::<CF_SYNC_POLICIES>() as u32,
@@ -109,18 +137,13 @@ pub fn register_as(root: &Path, provider_name: &str, provider_id: u128, identity
             Primary: CF_HYDRATION_POLICY_FULL,
             Modifier: CF_HYDRATION_POLICY_MODIFIER_NONE,
         },
-        Population: CF_POPULATION_POLICY {
-            Primary: if full { CF_POPULATION_POLICY_ALWAYS_FULL } else { CF_POPULATION_POLICY_PARTIAL },
-            Modifier: CF_POPULATION_POLICY_MODIFIER_NONE,
-        },
+        Population: CF_POPULATION_POLICY { Primary: population, Modifier: CF_POPULATION_POLICY_MODIFIER_NONE },
         InSync: CF_INSYNC_POLICY_TRACK_ALL,
         HardLink: CF_HARDLINK_POLICY_NONE,
         PlaceholderManagement: CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT,
     };
     // SAFETY: every pointer references a local that outlives the call.
-    let r = unsafe {
-        CfRegisterSyncRoot(&wide(root), &reg, &policies, CF_REGISTER_FLAG_DISABLE_ON_DEMAND_POPULATION_ON_ROOT)
-    };
+    let r = unsafe { CfRegisterSyncRoot(&wide(root), &reg, &policies, flags) };
     win("CfRegisterSyncRoot", r)
 }
 
@@ -136,7 +159,20 @@ pub fn unregister(root: &Path) -> Result<()> {
 /// Who registered the sync root at (or above) `path`, and with what
 /// identity; `None` outside any sync root.
 pub fn registration(path: &Path) -> Option<(String, Vec<u8>)> {
-    let mut buf = vec![0u8; size_of::<CF_SYNC_ROOT_STANDARD_INFO>() + 4096];
+    read_registration(path, 4096).ok().flatten()
+}
+
+/// Queries an existing, fully qualified path. Returns `Ok(None)` only if
+/// Cloud Files reports that the path is outside a sync root. A missing or
+/// inaccessible path, or a volume without Cloud Files support, can fail.
+/// A registration may belong to an ancestor of `path`.
+pub fn registration_checked(path: &Path) -> Result<Option<(String, Vec<u8>)>> {
+    // CfRegisterSyncRoot accepts up to 64 KiB of sync-root identity.
+    read_registration(path, 64 * 1024)
+}
+
+fn read_registration(path: &Path, max_identity: usize) -> Result<Option<(String, Vec<u8>)>> {
+    let mut buf = vec![0u8; size_of::<CF_SYNC_ROOT_STANDARD_INFO>() + max_identity];
     let mut got = 0u32;
     // SAFETY: `buf` is writable for its full length.
     let r = unsafe {
@@ -148,16 +184,26 @@ pub fn registration(path: &Path) -> Option<(String, Vec<u8>)> {
             Some(&mut got),
         )
     };
-    r.ok()?;
-    // SAFETY: the buffer begins with the structure, which may be unaligned.
+    if let Err(source) = r {
+        return if source.code() == ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT.to_hresult() {
+            Ok(None)
+        } else {
+            Err(Error::Win { what: "CfGetSyncRootInfoByPath", source })
+        };
+    }
+    let start = std::mem::offset_of!(CF_SYNC_ROOT_STANDARD_INFO, SyncRootIdentity);
+    let invalid_registration =
+        || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid Cloud Files registration information");
+    let returned = buf.get(..got as usize).filter(|b| b.len() >= start).ok_or_else(invalid_registration)?;
+    // SAFETY: the allocated buffer holds the header including its initialized
+    // trailing storage, and may be unaligned.
     let info: CF_SYNC_ROOT_STANDARD_INFO = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast()) };
     let name = String::from_utf16_lossy(
         &info.ProviderName[..info.ProviderName.iter().position(|&c| c == 0).unwrap_or(info.ProviderName.len())],
     );
-    let start = std::mem::offset_of!(CF_SYNC_ROOT_STANDARD_INFO, SyncRootIdentity);
     let len = info.SyncRootIdentityLength as usize;
-    let identity = buf.get(start..start + len)?.to_vec();
-    Some((name, identity))
+    let identity = returned[start..].get(..len).ok_or_else(invalid_registration)?.to_vec();
+    Ok(Some((name, identity)))
 }
 
 // --------------------------------------------------------------------- holds
@@ -370,6 +416,8 @@ pub struct Cancel {
 pub trait Provider: Send + Sync {
     fn fetch_data(&self, fetch: Fetch);
     fn cancel_fetch(&self, _cancel: Cancel) {}
+    /// Hands the directory request to a worker. Dropping it fails enumeration.
+    fn fetch_placeholders(&self, _request: FetchPlaceholders) {}
 }
 
 /// A live connection; dropping it disconnects.
@@ -398,7 +446,16 @@ impl Drop for Connection {
 
 /// Connects `provider` to the sync root at `root`.
 pub fn connect(root: &Path, provider: Arc<dyn Provider>) -> Result<Connection> {
-    let table = [
+    connect_impl(root, provider, false)
+}
+
+/// Connects a provider that can populate directories on first access.
+pub fn connect_with_population(root: &Path, provider: Arc<dyn Provider>) -> Result<Connection> {
+    connect_impl(root, provider, true)
+}
+
+fn connect_impl(root: &Path, provider: Arc<dyn Provider>, populate: bool) -> Result<Connection> {
+    let mut table = vec![
         CF_CALLBACK_REGISTRATION { Type: CF_CALLBACK_TYPE_FETCH_DATA, Callback: Some(on_fetch_data) },
         CF_CALLBACK_REGISTRATION { Type: CF_CALLBACK_TYPE_CANCEL_FETCH_DATA, Callback: Some(on_cancel_fetch_data) },
         // Who closed a placeholder, for the program tracker (`closes`).
@@ -406,8 +463,14 @@ pub fn connect(root: &Path, provider: Arc<dyn Provider>) -> Result<Connection> {
             Type: CF_CALLBACK_TYPE_NOTIFY_FILE_CLOSE_COMPLETION,
             Callback: Some(on_close_completion),
         },
-        CF_CALLBACK_REGISTRATION { Type: CF_CALLBACK_TYPE_NONE, Callback: None },
     ];
+    if populate {
+        table.push(CF_CALLBACK_REGISTRATION {
+            Type: CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS,
+            Callback: Some(population::on_fetch_placeholders),
+        });
+    }
+    table.push(CF_CALLBACK_REGISTRATION { Type: CF_CALLBACK_TYPE_NONE, Callback: None });
     let context = Box::into_raw(Box::new(provider));
     // SAFETY: the table ends with CF_CALLBACK_TYPE_NONE and the callbacks are
     // `extern "system"`; the context outlives the connection (freed in drop).
@@ -541,14 +604,27 @@ pub struct NewPlaceholder<'a> {
 /// created fully populated (we create their contents ourselves). Returns how
 /// many were created; one that already exists fails the call.
 pub fn create(dir: &Path, items: &[NewPlaceholder<'_>]) -> Result<u32> {
+    let (mut infos, _names) = create_infos(items, true);
+    let mut done = 0u32;
+    // SAFETY: `infos` points into `_names` and `items`, all alive across the
+    // synchronous call.
+    let r = unsafe { CfCreatePlaceholders(&wide(dir), &mut infos, CF_CREATE_FLAG_NONE, Some(&mut done)) };
+    win("CfCreatePlaceholders", r)?;
+    Ok(done)
+}
+
+fn create_infos(
+    items: &[NewPlaceholder<'_>],
+    populate_folders: bool,
+) -> (Vec<CF_PLACEHOLDER_CREATE_INFO>, Vec<Vec<u16>>) {
     let names: Vec<Vec<u16>> =
         items.iter().map(|i| std::ffi::OsStr::new(i.name).encode_wide().chain(Some(0)).collect()).collect();
-    let mut infos: Vec<CF_PLACEHOLDER_CREATE_INFO> = items
+    let infos = items
         .iter()
         .zip(&names)
         .map(|(i, name)| {
             let mut flags = CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC;
-            if i.folder {
+            if i.folder && populate_folders {
                 flags |= CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION;
             }
             CF_PLACEHOLDER_CREATE_INFO {
@@ -561,12 +637,7 @@ pub fn create(dir: &Path, items: &[NewPlaceholder<'_>]) -> Result<u32> {
             }
         })
         .collect();
-    let mut done = 0u32;
-    // SAFETY: `infos` points into `names` and `items`, all alive across the
-    // synchronous call.
-    let r = unsafe { CfCreatePlaceholders(&wide(dir), &mut infos, CF_CREATE_FLAG_NONE, Some(&mut done)) };
-    win("CfCreatePlaceholders", r)?;
-    Ok(done)
+    (infos, names)
 }
 
 /// Creates a folder placeholder whose contents are still in the cloud

@@ -39,7 +39,7 @@ fn main() {}
 mod win {
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime};
 
     use anyhow::{Context, Result};
     use oneup_app::tray::{self, Notices, View, id};
@@ -116,6 +116,7 @@ mod win {
                 }
             }
         }
+        let _ = oneup_app::search::drives::wake(&dir);
         let icon = Tray::new()?;
         let shared =
             Arc::new(Mutex::new(Shared { view: View::Connecting, failure: None, update: None, search_changed: false }));
@@ -235,58 +236,39 @@ mod win {
         });
     }
 
-    /// The automatic update download, in a process of its own (`oneup
-    /// updates --fetch`), ended at once if Windows reports a change to a
-    /// network where background transfers don't go. Whether it finished.
-    fn download_by_itself(dir: &Path) -> bool {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let Ok(exe) = oneup_app::launch::sibling("oneup.exe") else { return false };
-        let mut cmd = std::process::Command::new(exe);
-        cmd.arg("--data-dir").arg(dir).args(["updates", "--fetch"]).creation_flags(CREATE_NO_WINDOW);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let changes = tx.clone();
-        let _watch = oneup_sys::network::watch(move || drop(changes.send(oneup_app::updates::Heard::Changed))).ok();
-        let stop = || !oneup_app::updates::may_download_by_itself_now(dir);
-        match oneup_app::updates::run_stoppable(cmd, tx, rx, stop) {
-            Ok(oneup_app::updates::Ran::Finished(ok)) => ok,
-            Ok(oneup_app::updates::Ran::Stopped) => {
-                tracing::info!("the update download stopped: the network changed to one it doesn't go on");
-                false
-            }
-            Err(e) => {
-                tracing::info!(error = %e, "the update download couldn't run");
-                false
-            }
-        }
-    }
-
-    /// A few minutes after starting, then daily, or at once when the
-    /// settings window's "Check now" asks: download and check an update
-    /// (`oneup_app::updates`), and tell the icon's thread. The daily check
-    /// runs only when updates install automatically; asking always checks.
+    /// A successful automatic check starts the daily interval. A deferred
+    /// or failed check retries sooner. Manual checks keep their own timing.
     fn look_for_updates(dir: &Path, shared: &Mutex<Shared>, waker: &Waker) {
-        let signal = oneup_sys::signal::Signal::new(&oneup_app::updates::check_signal(dir)).ok();
-        let wait = |d: Duration| match &signal {
-            Some(s) => s.wait(d),
+        use oneup_app::updates::{self, AutomaticCheck};
+        const DAILY: Duration = Duration::from_secs(24 * 3600);
+        const RETRY: Duration = Duration::from_secs(30 * 60);
+
+        let signal = oneup_sys::signal::Signal::new(&updates::check_signal(dir)).ok();
+        let wait = |deadline: SystemTime| match &signal {
+            Some(s) => s
+                .wait_until(deadline)
+                .unwrap_or_else(|_| s.wait(deadline.duration_since(SystemTime::now()).unwrap_or_default())),
             None => {
-                std::thread::sleep(d);
+                std::thread::sleep(deadline.duration_since(SystemTime::now()).unwrap_or_default());
                 false
             }
         };
-        let mut asked = wait(Duration::from_secs(150));
+        let mut next = SystemTime::now() + Duration::from_secs(150);
         loop {
-            // By itself only where background transfers may go (not on a
-            // metered network, with a data budget, or offline), and stopped
-            // if the network changes to one of those meanwhile; asked,
-            // always, and never stopped.
-            let auto = oneup_app::config::load_updates(dir).is_ok_and(|u| u.auto)
-                && oneup_app::updates::may_download_by_itself_now(dir);
-            let fetched = !asked && auto && download_by_itself(dir);
-            let found = match oneup_app::updates::manager(dir) {
-                // What the download left is used; nothing is fetched again.
-                Ok(Some(um)) if asked || fetched => oneup_app::updates::check(um),
-                _ => Ok(None),
+            let found = if wait(next) {
+                match updates::manager(dir) {
+                    Ok(Some(um)) => updates::check(um),
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(e),
+                }
+            } else {
+                let checked = updates::check_automatically(dir);
+                let delay = if matches!(&checked, Ok(AutomaticCheck::Completed(_))) { DAILY } else { RETRY };
+                next = SystemTime::now() + delay;
+                checked.map(|result| match result {
+                    AutomaticCheck::Completed(ready) => ready,
+                    AutomaticCheck::Deferred => None,
+                })
             };
             match found {
                 Ok(Some(ready)) => {
@@ -295,9 +277,8 @@ mod win {
                     return;
                 }
                 Ok(None) => {}
-                Err(e) => tracing::info!(error = %format!("{e:#}"), "no update installed"),
+                Err(e) => tracing::debug!(error = %format!("{e:#}"), "update check failed"),
             }
-            asked = wait(Duration::from_secs(24 * 3600));
         }
     }
 

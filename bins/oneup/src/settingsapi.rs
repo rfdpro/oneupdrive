@@ -20,8 +20,13 @@ pub fn snapshot(dir: &Path) -> Result<Value> {
     let r = config::load_rules(dir, &store)?;
     let trim = crate::versions::trim_settings(&store)?;
     let policy = crate::versions::policy(&store)?;
-    let local = store.read(|o| o.meta_get(crate::sync::KEY_LOCAL))?;
-    let remote = store.read(|o| o.meta_get(crate::sync::KEY_REMOTE))?;
+    let work = crate::organization::is_work(dir)?;
+    let (local, remote) = store.read(|o| {
+        if work && o.meta_get(crate::sync::KEY_MARKER)?.is_none() {
+            return Ok((None, None));
+        }
+        Ok((o.meta_get(crate::sync::KEY_LOCAL)?, o.meta_get(crate::sync::KEY_REMOTE)?))
+    })?;
     let token = store.read(|o| o.meta_get(crate::sync::KEY_TOKEN))?.unwrap_or_default();
     let on_demand = local.as_deref().is_some_and(|l| crate::ondemand::is_on(Path::new(l), &token));
     let autostart = crate::launch::autostart(crate::launch::RUN_KEY, dir).ok().flatten().is_some();
@@ -42,19 +47,28 @@ pub fn snapshot(dir: &Path) -> Result<Value> {
     };
     let app = crate::moveover::app();
     let signed_as = crate::accounts::signed_in_as(dir);
+    let can_add_work = !work
+        && local.is_none()
+        && !crate::organization::signed_in(dir)
+        && crate::accounts::read(dir).is_some_and(|a| !a.default && !a.test_account);
     Ok(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "data_dir": shown(&dir.to_string_lossy()),
         "test_account": crate::test_account::load(dir)?.is_some(),
         // The stored sign-in, unless it was refused; nothing is sent anywhere
         // to find out.
-        "signed_in": oneup_graph::usable_sign_in(&dir.join("token.dpapi")),
+        "signed_in": crate::organization::signed_in(dir),
+        "work_account": work,
+        "can_add_work": can_add_work,
         "setup": setup,
         // A folder of its own, apart from the OneDrive app's (`%USERPROFILE%\OneDrive`).
         "whole_drive": crate::sync::WHOLE_DRIVE_ALLOWED,
-        "suggested_local": std::env::var_os("USERPROFILE").map(|h| Path::new(&h).join("OneUpDrive").to_string_lossy().into_owned()),
+        "suggested_local": std::env::var_os("USERPROFILE").map(|h| {
+            let name = if work || can_add_work { dir.file_name().unwrap_or_default() } else { std::ffi::OsStr::new("OneUpDrive") };
+            Path::new(&h).join(name).to_string_lossy().into_owned()
+        }),
         // Setup offers moving this folder over instead.
-        "app_folder": app.as_ref().map(crate::moveover::App::to_json),
+        "app_folder": app.as_ref().filter(|_| !work).map(crate::moveover::App::to_json),
         // Which account signed in (as `oneup login` noted it), and whether
         // it's the one the OneDrive app syncs (null: can't tell).
         "signed_in_as": signed_as.as_ref().map(|s| s.name.clone()),
@@ -139,7 +153,11 @@ pub fn snapshot(dir: &Path) -> Result<Value> {
         "experimental": config::load_experimental(dir)?,
         "office_opener": { "registered": crate::officeopen::is_registered(), "defaults": crate::officeopen::defaults() },
         "priority": { "first": first, "last": last },
-        "search": { "onedrive": search.onedrive, "hotkey": search.hotkey },
+        "search": {
+            "onedrive": search.onedrive, "hotkey": search.hotkey,
+            "local_drives": search.local_drives, "network_shares": search.network_shares,
+            "index_paused": search.index_paused
+        },
         "databases": databases_json(dir)?,
         "sync": { "interval_minutes": interval.minutes, "keep_push": interval.keep_push },
         "network": network_json(dir, &a)?,
@@ -725,6 +743,15 @@ pub fn search_with(mut s: config::Search, v: &Value) -> Result<config::Search> {
             crate::search::Hotkey::parse(h)?.to_string()
         };
     }
+    if let Some(v) = get(v, "local_drives") {
+        s.local_drives = v.as_bool().context("local_drives: on or off")?;
+    }
+    if let Some(v) = get(v, "network_shares") {
+        s.network_shares = v.as_bool().context("network_shares: on or off")?;
+    }
+    if let Some(v) = get(v, "index_paused") {
+        s.index_paused = v.as_bool().context("index_paused: on or off")?;
+    }
     Ok(s)
 }
 
@@ -814,6 +841,7 @@ pub struct Setup {
     pub local: std::path::PathBuf,
     /// `/A/B`; the whole drive only once [`crate::sync::WHOLE_DRIVE_ALLOWED`].
     pub remote: String,
+    work_target: Option<(String, Option<String>)>,
     /// `none` or `dev`.
     pub preset: String,
     pub on_demand: bool,
@@ -821,6 +849,11 @@ pub struct Setup {
 
 impl Setup {
     pub fn from_json(v: &Value) -> Result<Self> {
+        let field = |key| v.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let drive = field("drive_id");
+        let folder = field("folder_id");
+        ensure_work_target(drive, folder, field("remote"))?;
+        let work_target = drive.map(|id| (id.to_owned(), folder.map(str::to_owned)));
         let local = v.get("local").and_then(Value::as_str).map(str::trim).unwrap_or_default();
         if local.is_empty() {
             bail!("choose a folder on this PC");
@@ -836,21 +869,31 @@ impl Setup {
         if !local.is_dir() {
             bail!("{} isn't a folder", local.display());
         }
-        let remote = crate::sync::normalize_remote(v.get("remote").and_then(Value::as_str).unwrap_or_default())?;
+        let remote = if work_target.is_some() {
+            "/".into()
+        } else {
+            crate::sync::normalize_remote(field("remote").unwrap_or_default())?
+        };
         let preset = v.get("preset").and_then(Value::as_str).unwrap_or("dev");
         if preset != "imported" && crate::setup::preset_rules(preset).is_none() {
             bail!("unknown list of things to leave out: {preset}");
         }
         let on_demand = v.get("on_demand").and_then(Value::as_bool).unwrap_or(true);
-        Ok(Setup { local, remote, preset: preset.to_string(), on_demand })
+        Ok(Setup { local, remote, work_target, preset: preset.to_string(), on_demand })
     }
 
     fn sync(&self, dir: &Path) -> Vec<std::ffi::OsString> {
         let mut a: Vec<std::ffi::OsString> = vec!["--data-dir".into(), dir.into(), "sync".into()];
         a.push(self.local.clone().into());
+        if let Some((drive, folder)) = &self.work_target {
+            a.extend(["--drive-id".into(), drive.into()]);
+            if let Some(folder) = folder {
+                a.extend(["--folder-id".into(), folder.into()]);
+            }
+        } else {
+            a.extend(["--remote".into(), self.remote.clone().into()]);
+        }
         a.extend([
-            "--remote".into(),
-            self.remote.clone().into(),
             "--exclude".into(),
             (if self.preset == "imported" { "none" } else { &self.preset }).into(),
             "--review-initial".into(),
@@ -875,6 +918,19 @@ impl Setup {
         }
         a
     }
+}
+
+fn ensure_work_target(drive: Option<&str>, folder: Option<&str>, remote: Option<&str>) -> Result<()> {
+    if drive.is_none() && folder.is_some() {
+        bail!("Enter the work drive ID before entering a folder ID.");
+    }
+    if drive.is_some() && remote.is_some() {
+        bail!("Select either a work drive or a OneDrive Personal folder.");
+    }
+    if [drive, folder].into_iter().flatten().any(|id| id.starts_with('-')) {
+        bail!("Enter the Graph drive or folder ID.");
+    }
+    Ok(())
 }
 
 /// What sync did with `rel` in the data folder's synced folder (everything
@@ -1165,10 +1221,17 @@ pub fn save(dir: &Path, section: &str, v: &Value) -> Result<()> {
             config::save_updates(dir, &u)
         }
         "search" => {
-            let s = search_with(config::load_search(dir)?, v)?;
+            let before = config::load_search(dir)?;
+            let s = search_with(before.clone(), v)?;
             config::save_search(dir, &s)?;
             // The icon in the notification area holds the hotkey.
             crate::tray::settings_changed(dir);
+            if s.local_drives != before.local_drives
+                || s.network_shares != before.network_shares
+                || s.index_paused != before.index_paused
+            {
+                crate::search::drives::wake(dir)?;
+            }
             Ok(())
         }
         "priority" => {
@@ -1494,6 +1557,11 @@ mod tests {
         let whole = json!({ "local": here.to_string_lossy(), "remote": "/" });
         assert_eq!(bad(whole), !crate::sync::WHOLE_DRIVE_ALLOWED, "the whole drive, once released");
         assert!(bad(json!({ "local": here.to_string_lossy(), "remote": "/A", "preset": "most" })));
+        let work = Setup::from_json(&json!({ "local": here, "drive_id": "drive", "folder_id": "folder" })).unwrap();
+        let work = text(work.pair(dir));
+        assert!(work.windows(4).any(|args| args == ["--drive-id", "drive", "--folder-id", "folder"]));
+        assert!(!work.iter().any(|arg| arg == "--remote"));
+        assert!(bad(json!({ "local": here, "remote": "/A", "drive_id": "drive" })));
     }
 
     #[test]

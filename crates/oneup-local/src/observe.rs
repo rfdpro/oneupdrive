@@ -14,13 +14,17 @@
 //!   record, but unprivileged records carry no names (measured), so the
 //!   item is read from its parent's listing without being opened ([`Lookup`]:
 //!   while a file is open, some programs can't save it by renaming another
-//!   file over it, see `win::Volume`). It's looked up there under its
-//!   stored name, then under names other items of that folder gave up in
-//!   the same batch (a save by rename leaves the new file with the old
-//!   one's name), each one lookup in the folder's index; failing those, a
-//!   folder of at most [`LIST_WHOLE_MAX`] entries is listed whole, once per
-//!   batch (stopping past that many: the folder may have filled since). Only
-//!   an item with a new name in a larger folder is opened, by file ID
+//!   file over it, see `win::Volume`). The lone changed item of a folder is
+//!   looked up there under its stored name, then under names other items of
+//!   that folder gave up in the same batch (a save by rename leaves the new
+//!   file with the old one's name), each one lookup in the folder's index;
+//!   failing those, a folder of at most [`LIST_WHOLE_MAX`] entries is
+//!   listed whole, once per batch (stopping past that many: the folder may
+//!   have filled since). A folder with several changed items is listed
+//!   whole once for all of them, up to [`LIST_WHOLE_MAX`] entries per item,
+//!   and each is found there by ID; their names are tried only if the
+//!   listing stopped past that bound. Only an item with a new name in a
+//!   larger folder is opened, by file ID
 //!   ([`Volume::stat_in`]), and only if still in the record's folder. Not
 //!   in the record's folder any more: it moved or went since, it's left as
 //!   it was (never taken for deleted), and its later record says so. Then:
@@ -45,6 +49,16 @@
 //! rebuild the tree. A rescan records **no** evidence: whatever disappeared
 //! meanwhile reads as Missing (`data-safety.md` invariant 3).
 //!
+//! ## While a scan runs ([`crate::Scan::follow_journal`])
+//! Listing a whole drive can take longer than its journal keeps history (32
+//! MiB by default: a few hours on a quiet system drive, minutes during a
+//! build). A scan that only replays the journal once it ends would then
+//! always find it wrapped and start over. A scan can instead apply the
+//! journal as it lists, so its bookmark stays recent. Records then only
+//! touch folders already listed: a folder still queued counts as outside the
+//! tree, since the scan stores what it holds when it lists it. An item moved
+//! into a queued folder leaves the tree until that listing finds it again.
+//!
 //! ## Delete records read ahead ([`SeenDeletes`])
 //! The agent's journal watcher reads every record as it's written, while
 //! the observer only runs between rounds. A long round on a busy disk (a
@@ -60,9 +74,9 @@
 //! ## Cost
 //! Proportional to the journal's records, not the tree: a few indexed
 //! lookups per mentioned ID, and per item inside the tree a lookup or two
-//! in its folder's index (or a share of one whole listing of a folder of at
-//! most [`LIST_WHOLE_MAX`] entries per batch). Folders are listed only when
-//! they enter the tree or for such a lookup. The journal is volume-wide, so
+//! in its folder's index (or a share of one whole listing of its folder per
+//! batch, of at most [`LIST_WHOLE_MAX`] entries per item read there).
+//! Folders are listed only when they enter the tree or for such a lookup. The journal is volume-wide, so
 //! activity elsewhere on the disk costs a lookup per record and nothing more.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -125,6 +139,11 @@ pub enum Error {
     Scan(#[from] crate::scan::Error),
     #[error("scan again ({0}): `oneup scan <folder>`")]
     NeedsRescan(Rescan),
+    #[error("a file or folder needed to apply changes is busy")]
+    Busy,
+    /// The thread that reads the journal for a scan couldn't start.
+    #[error("the change journal's reader couldn't start: {0}")]
+    Thread(std::io::Error),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -166,6 +185,8 @@ pub enum Stat {
     Gone,
     /// It exists but couldn't be read.
     Unreadable,
+    /// A temporary Windows sharing or lock refusal.
+    Busy,
 }
 
 /// An item to read, with what the store knows that lets it be read from
@@ -180,17 +201,28 @@ pub struct Lookup {
     /// that renames a new file over the old one, or moves the old one
     /// aside first, leaves the new file with the old one's name).
     pub names: Vec<String>,
-    /// Whether `parent` is small enough to list whole when no name finds
-    /// the item ([`LIST_WHOLE_MAX`]).
-    pub list_whole: bool,
+    /// The most entries `parent` may hold to be listed whole when no name
+    /// finds the item; 0: it isn't listed ([`LIST_WHOLE_MAX`]).
+    pub list_upto: usize,
+    /// `parent`'s listing serves several items of the batch: it's read
+    /// first, and finds each of them by ID. Its names are tried only if the
+    /// folder outgrew the bound since the store counted it.
+    pub listing_first: bool,
 }
 
-/// The most entries a folder may hold to be listed whole for an item none
-/// of whose [`Lookup::names`] finds it (a new name). Listed once per batch,
-/// for all of its items that need it. The live listing stops past this many
-/// entries as well (the store's count can be behind). A larger folder's item is opened by
-/// ID instead: listing it per batch would cost more than the folder's
-/// changes, and that open is brief.
+/// The most entries a folder may hold, per item of a batch read in it, to
+/// be listed whole: once per batch, for all of them. One listing call
+/// returns a couple of thousand entries, about what one lookup by name
+/// costs, and an item with a new name costs up to [`NAMES_MAX`] lookups
+/// before it's opened. A lone item first tries its names. Several items
+/// are read from the listing alone: a build that writes each output anew
+/// next to the old one and deletes that one costs a whole listing per batch
+/// rather than eight failed lookups per output (measured on 5,000 outputs
+/// in one folder: 9.5 s to follow by names, 0.3 s from shared listings;
+/// 5,000 edits there, 0.7 s and 0.2 s). The live listing stops past the
+/// bound too (the store's count can be behind). A larger folder's item is opened by ID instead:
+/// listing it per batch would cost more than its changes, and that open is
+/// brief.
 pub const LIST_WHOLE_MAX: usize = 4096;
 
 /// At most this many [`Lookup::names`] are tried: each is one lookup in the
@@ -203,6 +235,12 @@ fn listed_folder(o: &Ops<'_>, id: u128) -> Result<bool> {
     Ok(o.local_get(id)?.is_some_and(|r| matches!(r.kind, LocalKind::Folder | LocalKind::Root) && r.skip == Skip::None))
 }
 
+/// Whether records for children of `id` apply: a [`listed_folder`], and
+/// while a scan runs one it has listed already (see the module docs).
+fn in_tree(o: &Ops<'_>, id: u128, scanning: bool) -> Result<bool> {
+    Ok(listed_folder(o, id)? && !(scanning && o.local_is_queued(id)?))
+}
+
 /// What [`reapply_rules`] changed.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Reapplied {
@@ -212,8 +250,8 @@ pub struct Reapplied {
     pub included: usize,
 }
 
-/// Brings a finished scan in line with changed name-only folder rules,
-/// without a rescan (`docs/architecture/rules.md`): a folder that is now
+/// Brings a finished scan in line with changed folder rules, by name or by
+/// folder ID, without a rescan (`docs/architecture/rules.md`): a folder that is now
 /// excluded keeps its own row, marked excluded, and loses what was stored
 /// below it; one that no longer is gets unmarked and queued, and the
 /// observer lists it at its next catch-up. Database only. Dropping rows is
@@ -230,7 +268,11 @@ pub fn reapply_rules(o: &Ops<'_>, rules: &ExcludeSet) -> oneup_store::Result<Opt
     let top = root.root_file_id;
     let mut flip = Vec::new();
     o.for_each_local_folder(|id, parent, name, skip| {
-        let want = (parent == Some(top) && oneup_rules::is_engine_dir(name)) || rules.excludes_folder(name);
+        // By ID as well (a drive catalog's vaults and data folders): a
+        // folder left out by ID must not come back for its name.
+        let want = (parent == Some(top) && oneup_rules::is_engine_dir(name))
+            || rules.excludes_folder(name)
+            || rules.excludes_folder_id(id);
         match (skip, want) {
             (Skip::None, true) => flip.push((id, true)),
             (Skip::Excluded, false) => flip.push((id, false)),
@@ -272,6 +314,33 @@ pub fn apply_records(
     stat: &mut dyn FnMut(&Lookup) -> Stat,
     ch: &mut Changes,
 ) -> Result<()> {
+    apply(o, Tree { root_id, rules, scanning: false, check_plaintext_writes: true }, records, stat, ch)
+}
+
+/// The tree a batch of records is applied to.
+#[derive(Clone, Copy)]
+pub(crate) struct Tree<'a> {
+    pub(crate) root_id: u128,
+    pub(crate) rules: &'a ExcludeSet,
+    /// A scan is still listing it (see the module docs).
+    pub(crate) scanning: bool,
+    check_plaintext_writes: bool,
+}
+
+#[cfg(windows)]
+impl<'a> Tree<'a> {
+    pub(crate) fn new(root_id: u128, cfg: &'a crate::Config, scanning: bool) -> Self {
+        Self { root_id, rules: &cfg.rules, scanning, check_plaintext_writes: cfg.check_plaintext_writes }
+    }
+}
+
+fn apply(
+    o: &Ops<'_>,
+    Tree { root_id, rules, scanning, check_plaintext_writes }: Tree<'_>,
+    records: &[UsnRecord],
+    stat: &mut dyn FnMut(&Lookup) -> Stat,
+    ch: &mut Changes,
+) -> Result<()> {
     // Last record per ID, in the order those last records were written:
     // that's each item's most recent known parent, and keeps parents that
     // settled earlier ahead of children that settled later.
@@ -282,12 +351,25 @@ pub fn apply_records(
     let mut order: Vec<usize> = last.into_values().collect();
     order.sort_unstable();
     let freed = freed_names(o, records)?;
-    let mut small: HashMap<u128, bool> = HashMap::new();
+    // Items each folder's listing may serve: the ones read below (all but
+    // deletes and the scanned folder itself), counted before any is read.
+    let mut to_read: HashMap<u128, usize> = HashMap::new();
+    for r in order.iter().map(|&i| &records[i]) {
+        if r.file_id.0 != root_id && !r.has(reason::FILE_DELETE) {
+            *to_read.entry(r.parent_id.0).or_default() += 1;
+        }
+    }
+    // How large each folder may be to be listed whole, once per batch.
+    let mut list_upto: HashMap<u128, usize> = HashMap::new();
     // A write to a file's data: a hash of it made for finding duplicates no
     // longer stands, even if the write kept its size and put its time back.
     let data = reason::DATA_OVERWRITE | reason::DATA_EXTEND | reason::DATA_TRUNCATION;
+    let mut written = std::collections::HashSet::new();
     for r in records.iter().filter(|r| r.reason & data != 0) {
-        o.local_only_hash_forget(r.file_id.0)?;
+        if written.insert(r.file_id.0) {
+            o.local_only_hash_forget(r.file_id.0)?;
+            o.forget_upload_recheck(r.file_id.0)?;
+        }
     }
 
     for r in order.into_iter().map(|i| &records[i]) {
@@ -336,13 +418,24 @@ pub fn apply_records(
         }
 
         let parent = r.parent_id.0;
-        if !listed_folder(o, parent)? {
+        if !in_tree(o, parent, scanning)? {
             if let Some(old) = known {
                 ch.dirty.extend(old.parent_id);
                 ch.left += o.local_remove_subtree(id)? as u64;
             }
             continue;
         }
+        // Counted once per folder and batch, and never past the bound.
+        let sharing = to_read.get(&parent).copied().unwrap_or(1).max(1);
+        let upto = match list_upto.get(&parent) {
+            Some(&u) => u,
+            None => {
+                let bound = LIST_WHOLE_MAX.saturating_mul(sharing);
+                let u = if o.local_child_count_upto(parent, bound.saturating_add(1))? <= bound { bound } else { 0 };
+                list_upto.insert(parent, u);
+                u
+            }
+        };
         let mut names: Vec<String> = known.iter().map(|k| k.name.clone()).collect();
         for n in freed.get(&parent).into_iter().flatten().rev() {
             if names.len() >= NAMES_MAX {
@@ -352,17 +445,11 @@ pub fn apply_records(
                 names.push(n.clone());
             }
         }
-        // Counted once per folder and batch, and never past the bound.
-        let list_whole = match small.get(&parent) {
-            Some(&s) => s,
-            None => {
-                let s = o.local_child_count_upto(parent, LIST_WHOLE_MAX + 1)? <= LIST_WHOLE_MAX;
-                small.insert(parent, s);
-                s
-            }
-        };
-        let entry = match stat(&Lookup { id: r.file_id, parent: r.parent_id, names, list_whole }) {
+        let listing_first = sharing > 1 && upto > 0;
+        let lookup = Lookup { id: r.file_id, parent: r.parent_id, names, list_upto: upto, listing_first };
+        let entry = match stat(&lookup) {
             Stat::Found(e) if !e.name.is_empty() => e,
+            Stat::Busy => return Err(Error::Busy),
             Stat::Found(_) | Stat::Unreadable => {
                 ch.unreadable += 1;
                 continue;
@@ -370,6 +457,9 @@ pub fn apply_records(
             Stat::Gone => continue,
         };
         let row = classify::to_row(&entry, parent, parent == root_id, rules);
+        if check_plaintext_writes && row.kind == LocalKind::File && written.contains(&id) {
+            o.invalidate_same_stamp(id, row.size, row.mtime)?;
+        }
         ch.dirty.insert(parent);
         let was_listed = match &known {
             None => {
@@ -393,7 +483,13 @@ pub fn apply_records(
             }
         };
         o.local_update(&row)?;
-        if row.kind == LocalKind::Folder && row.skip == Skip::None && !was_listed {
+        let listable = row.kind == LocalKind::Folder && row.skip == Skip::None;
+        if scanning && row.kind == LocalKind::Folder && !listable {
+            // A queued folder renamed to an excluded name: the scan must not
+            // list it.
+            o.local_dequeue(id)?;
+        }
+        if listable && !was_listed {
             o.local_enqueue(id, 1)?;
             ch.folders_queued += 1;
             ch.dirty.insert(id);
@@ -426,15 +522,15 @@ fn freed_names(o: &Ops<'_>, records: &[UsnRecord]) -> Result<HashMap<u128, Vec<S
 /// observer has read past them; past this, the oldest go, and their items
 /// are held after a rescan as they would be without the log.
 const SEEN_MAX: usize = 1 << 18;
+const RECENT_DELETES_MAX: usize = 1 << 15;
 
 /// Delete records of items in the trees, read by the journal watcher ahead
-/// of the observer (see the module docs). One per process
-/// ([`seen_deletes`]); a process without a watcher leaves it empty. File IDs
-/// belong to the volume, not the journal, so records from a journal since
-/// replaced still count: a rescan uses them all ([`note_seen_deletes`]).
+/// of the observer (see the module docs). One per watched root. File IDs
+/// belong to the volume, so records from its previous journal are eligible.
 #[derive(Debug, Default)]
 pub struct SeenDeletes {
     inner: Mutex<VecDeque<Segment>>,
+    recent: Mutex<VecDeque<(u64, i64, u128)>>,
 }
 
 /// One journal's records, oldest journal first.
@@ -450,11 +546,23 @@ struct Segment {
 
 impl SeenDeletes {
     pub const fn new() -> Self {
-        Self { inner: Mutex::new(VecDeque::new()) }
+        Self { inner: Mutex::new(VecDeque::new()), recent: Mutex::new(VecDeque::new()) }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<Segment>> {
         self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Keeps recent raw deletes while the worker looks up synced items.
+    /// Recovery can still verify them if the worker is delayed or full.
+    pub fn capture(&self, journal_id: u64, records: &[UsnRecord]) {
+        if records.is_empty() {
+            return;
+        }
+        let mut recent = self.recent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        recent.extend(records.iter().filter(|r| r.has(reason::FILE_DELETE)).map(|r| (journal_id, r.usn, r.file_id.0)));
+        let excess = recent.len().saturating_sub(RECENT_DELETES_MAX);
+        recent.drain(..excess);
     }
 
     /// Records that journal `journal_id` holds a delete record for `id` at
@@ -488,12 +596,21 @@ impl SeenDeletes {
         while seg.ids.front().is_some_and(|&(usn, _)| usn < seg.floor) {
             seg.ids.pop_front();
         }
+        self.recent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|&(id, usn, _)| id != journal_id || usn >= seg.floor);
     }
 
-    /// Every record held, of any journal, oldest first: (journal, USN, ID).
+    /// Every record held, keyed by journal, USN, and file ID.
     pub fn pending(&self) -> Vec<(u64, i64, u128)> {
         let s = self.lock();
-        s.iter().flat_map(|g| g.ids.iter().map(|&(usn, id)| (g.journal_id, usn, id))).collect()
+        let mut pending: Vec<_> =
+            s.iter().flat_map(|g| g.ids.iter().map(|&(usn, id)| (g.journal_id, usn, id))).collect();
+        pending.extend(self.recent.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().copied());
+        pending.sort_unstable();
+        pending.dedup();
+        pending
     }
 
     /// Forgets `done` (from [`SeenDeletes::pending`]) once acted on, and
@@ -502,12 +619,21 @@ impl SeenDeletes {
     /// is still refused.
     pub fn acknowledge(&self, done: &[(u64, i64, u128)]) {
         let mut s = self.lock();
+        let mut last_by_journal = HashMap::<u64, i64>::new();
+        for &(id, usn, _) in done {
+            let last = last_by_journal.entry(id).or_insert(usn);
+            *last = (*last).max(usn);
+        }
         for g in s.iter_mut() {
-            let Some(last) = done.iter().filter(|d| d.0 == g.journal_id).map(|d| d.1).max() else { continue };
+            let Some(&last) = last_by_journal.get(&g.journal_id) else { continue };
             while g.ids.front().is_some_and(|&(usn, _)| usn <= last) {
                 g.ids.pop_front();
             }
         }
+        self.recent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|&(id, usn, _)| last_by_journal.get(&id).is_none_or(|&last| usn > last));
     }
 
     /// The IDs held from journal `journal_id`.
@@ -521,7 +647,7 @@ impl SeenDeletes {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.len() == 0 && self.recent.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
     }
 }
 
@@ -536,13 +662,6 @@ fn segment(s: &mut VecDeque<Segment>, journal_id: u64) -> &mut Segment {
         }
     };
     &mut s[i]
-}
-
-static SEEN: SeenDeletes = SeenDeletes::new();
-
-/// This process's [`SeenDeletes`].
-pub fn seen_deletes() -> &'static SeenDeletes {
-    &SEEN
 }
 
 /// Keeps, in `seen`, the delete records among `records` (journal
@@ -583,7 +702,12 @@ pub fn remember_deletes(
 /// (`Ops::note_local_deleted`). Returns how many did.
 pub fn note_seen_deletes(store: &mut Store, seen: &SeenDeletes) -> oneup_store::Result<u64> {
     let Some(root) = store.read(|o| o.local_root())? else { return Ok(0) };
-    let pending = seen.pending();
+    let mut pending = seen.pending();
+    if let Some((journal, cursor)) = root.journal {
+        // The watcher can read beyond what the rescan replayed. Keep those
+        // records for the observer or the next recovery.
+        pending.retain(|&(id, usn, _)| id != journal || usn < cursor);
+    }
     if pending.is_empty() {
         return Ok(0);
     }
@@ -605,10 +729,13 @@ pub fn note_seen_deletes(store: &mut Store, seen: &SeenDeletes) -> oneup_store::
 #[cfg(windows)]
 pub use driver::Observer;
 #[cfg(windows)]
-pub use driver::{JournalTail, Tailed};
+pub use driver::{JournalFeed, JournalPump, JournalTail, Tailed};
+#[cfg(windows)]
+pub(crate) use driver::{Reader, apply_pumped};
 
 #[cfg(windows)]
 mod driver {
+    use std::collections::VecDeque;
     use std::path::Path;
 
     use oneup_ntfs::FileId;
@@ -617,10 +744,460 @@ mod driver {
     use oneup_ntfs::win::{self, Volume};
     use oneup_store::{LocalRoot, Store};
 
-    use super::{Changes, Error, LIST_WHOLE_MAX, Lookup, Rescan, Result, Stat, apply_records};
+    use super::{Changes, Error, Lookup, Rescan, Result, Stat, Tree, apply};
     use crate::classify;
     use crate::scan::{Config, Progress, list_queued};
     use std::collections::HashMap;
+
+    /// A journal position, read from and applied to a tree: the observer's,
+    /// and a scan's that follows the journal ([`crate::Scan::follow_journal`]).
+    pub(crate) struct Reader {
+        pub(crate) journal_id: u64,
+        pub(crate) cursor: i64,
+        /// Journal read buffer. 64 KiB holds several hundred records.
+        jbuf: Vec<u8>,
+    }
+
+    impl Reader {
+        pub(crate) fn new((journal_id, cursor): (u64, i64)) -> Self {
+            Self { journal_id, cursor, jbuf: vec![0u8; 64 * 1024] }
+        }
+
+        /// Where the journal ends now. A rescan is needed if it was replaced
+        /// or no longer reaches back to the position.
+        pub(crate) fn end(&self, volume: &Volume) -> Result<i64> {
+            let j = volume.query_journal()?;
+            if j.journal_id != self.journal_id || self.cursor > j.next_usn {
+                return Err(Error::NeedsRescan(Rescan::JournalReplaced));
+            }
+            if self.cursor < oldest(&j) {
+                return Err(Error::NeedsRescan(Rescan::JournalWrapped));
+            }
+            Ok(j.next_usn)
+        }
+
+        /// Reads one batch from the position and applies it to `tree` in
+        /// `store`, in one transaction with the new position. Returns `false`
+        /// when there was nothing more to read.
+        pub(crate) fn apply_next(
+            &mut self,
+            store: &mut Store,
+            volume: &Volume,
+            tree: Tree<'_>,
+            buf: &mut [u8],
+            ch: &mut Changes,
+        ) -> Result<bool> {
+            let (next, records) = match volume.read_journal(self.journal_id, self.cursor, false, &mut self.jbuf) {
+                Ok((next, recs)) => (next, recs.collect::<std::result::Result<Vec<UsnRecord>, _>>()?),
+                // A read can fail because the journal wrapped or was reset
+                // meanwhile; say so rather than just failing.
+                Err(e) => {
+                    self.end(volume)?;
+                    return Err(e.into());
+                }
+            };
+            if next <= self.cursor {
+                return Ok(false);
+            }
+            self.apply_batch(store, volume, tree, buf, ch, &records, next)?;
+            Ok(true)
+        }
+
+        /// Applies `records`, read up to `next`, to `tree` in `store`, in one
+        /// transaction with the new position.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn apply_batch(
+            &mut self,
+            store: &mut Store,
+            volume: &Volume,
+            tree: Tree<'_>,
+            buf: &mut [u8],
+            ch: &mut Changes,
+            records: &[UsnRecord],
+            next: i64,
+        ) -> Result<()> {
+            ch.records += records.len() as u64;
+            // Whole listings, per folder, for this batch only.
+            let mut listings: HashMap<u128, Option<Vec<DirEntry>>> = HashMap::new();
+            let mut stat = |l: &Lookup| read_item(volume, l, &mut listings, buf);
+            store.try_write(|o| {
+                apply(o, tree, records, &mut stat, ch)?;
+                o.local_set_journal_cursor(next)?;
+                Ok::<_, Error>(())
+            })?;
+            self.cursor = next;
+            Ok(())
+        }
+    }
+
+    /// How long a [`JournalPump`]'s thread waits after a read found no new
+    /// record. It reads without blocking: a read that blocks in the kernel
+    /// waits for the next record however long that takes (its time limit
+    /// doesn't apply when none comes, measured), holding the volume open
+    /// after its pump is gone. Dropping the pump wakes the thread at once.
+    const PUMP_IDLE: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// The longest an observer's catch-up from a [`JournalPump`] waits for
+    /// the pump to read up to the journal's end.
+    const PUMP_CATCH_UP: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// The most records a scan or an observer applies in one transaction
+    /// from a [`JournalPump`].
+    const PUMP_CHUNK: usize = 4096;
+
+    /// Some records of a [`JournalPump`]: where they start, and the
+    /// position after them.
+    pub(crate) struct Pumped {
+        pub(crate) records: Vec<UsnRecord>,
+        journal_id: u64,
+        pub(crate) start: i64,
+        pub(crate) next: i64,
+    }
+
+    /// What a [`JournalPump`]'s thread has read and its owner not yet taken.
+    struct Queue {
+        records: VecDeque<UsnRecord>,
+        journal_id: u64,
+        /// The position of the first queued record (of the next read's,
+        /// when none is queued).
+        start: i64,
+        /// The position after the last queued record.
+        next: i64,
+        /// Direct replay can commit past the watcher without a contiguous queue.
+        applied: Option<(u64, i64)>,
+        /// Records were lost: the journal turned over before they were read,
+        /// or was replaced.
+        lost: bool,
+        /// The thread couldn't read on.
+        failed: Option<win::Error>,
+        /// The pump was dropped: the thread ends.
+        closed: bool,
+    }
+
+    type Shared = std::sync::Arc<(std::sync::Mutex<Queue>, std::sync::Condvar)>;
+
+    /// Reads a volume's change journal on a thread of its own, from a
+    /// position on, as its records are written, and queues them until a scan
+    /// or an observer applies them ([`crate::Scan::follow_pumped`],
+    /// [`Observer::catch_up_pumped`]), which must have their position where
+    /// the pump started. Applying waits for a scan's steps (a minute or more
+    /// each on a large catalog) or a compaction, while a burst of changes (a
+    /// Python environment being installed: 300,000 records in a minute,
+    /// measured) can turn a 32 MiB journal over in about that long. Reading
+    /// keeps up with any such burst. Every read goes to one queue of
+    /// records (a blocking read returns as soon as one exists, so reads are
+    /// often small), capped at the number the owner gives (about 100 bytes
+    /// of memory each), past which the thread waits for room. Journal loss
+    /// shows only as the thread finding records gone, or its failing as an
+    /// error, both reported before anything more is applied. Dropped, the
+    /// pump's thread ends at once.
+    pub struct JournalPump {
+        shared: Shared,
+        thread: Option<std::thread::JoinHandle<()>>,
+        high_water: Option<usize>,
+    }
+
+    /// Publishes records from the agent's existing blocking journal watcher.
+    pub struct JournalFeed {
+        shared: std::sync::Weak<(std::sync::Mutex<Queue>, std::sync::Condvar)>,
+        max_records: usize,
+    }
+
+    impl Drop for JournalFeed {
+        fn drop(&mut self) {
+            if let Some(shared) = self.shared.upgrade() {
+                let (lock, wake) = &*shared;
+                lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).closed = true;
+                wake.notify_all();
+            }
+        }
+    }
+
+    impl JournalFeed {
+        /// Keeps the newest contiguous records. The watcher must keep going
+        /// even when sync has no room for older records.
+        pub fn publish(&self, read: &Tailed) {
+            let Some(shared) = self.shared.upgrade() else { return };
+            let (lock, wake) = &*shared;
+            let mut q = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let from = read.start;
+            if read.lost || (q.journal_id, q.next) != from {
+                q.records.clear();
+                (q.journal_id, q.start) = from;
+            }
+            let floor = q.applied.filter(|&(id, _)| id == from.0).map_or(q.start, |(_, cursor)| cursor);
+            let unapplied = &read.records[read.records.partition_point(|r| r.usn < floor)..];
+            let skip = unapplied.len().saturating_sub(self.max_records);
+            let incoming = &unapplied[skip..];
+            let excess = (q.records.len() + incoming.len()).saturating_sub(self.max_records);
+            q.records.drain(..excess);
+            q.records.extend(incoming.iter().cloned());
+            q.next = read.end;
+            if excess > 0 || skip > 0 {
+                q.start = q.records.front().map_or(q.next, |r| r.usn);
+            }
+            q.start = q.start.max(floor.min(q.next));
+            wake.notify_all();
+        }
+    }
+
+    impl Drop for JournalPump {
+        fn drop(&mut self) {
+            self.queue().closed = true;
+            self.shared.1.notify_all();
+        }
+    }
+
+    impl JournalPump {
+        /// A bounded backlog fed by the existing watcher, without a second
+        /// reader or a timer. A missed range is detectable at replay.
+        pub fn live(max_records: usize) -> (Self, JournalFeed) {
+            let shared = Self::queue_at((0, 0));
+            let max_records = max_records.max(1);
+            let feed = JournalFeed { shared: std::sync::Arc::downgrade(&shared), max_records };
+            (Self { shared, thread: None, high_water: Some(max_records.div_ceil(2)) }, feed)
+        }
+
+        /// Leave half the live buffer available while operations already under way settle.
+        pub fn needs_replay(&self) -> bool {
+            self.high_water.is_some_and(|limit| self.waiting() >= limit)
+        }
+
+        /// Bounds the queue by the configured database cache. A record
+        /// takes about 100 bytes, including its place in the queue.
+        pub fn records_for_cache(cache_kib: u32) -> usize {
+            (cache_kib as usize * 1024 / 100).clamp(1 << 18, 1 << 22)
+        }
+
+        /// Starts reading at `from`, on the volume holding `path`, queueing
+        /// at most `max_records`. `NeedsRescan` if the journal no longer
+        /// reaches back that far, or was replaced.
+        pub fn start(path: &Path, from: (u64, i64), max_records: usize) -> Result<Self> {
+            let mut tail = JournalTail::open(path, Some(from))?;
+            let at = tail.position();
+            if at.0 != from.0 {
+                return Err(Error::NeedsRescan(Rescan::JournalReplaced));
+            }
+            if at.1 != from.1 {
+                return Err(Error::NeedsRescan(Rescan::JournalWrapped));
+            }
+            let shared = Self::queue_at(from);
+            let theirs = std::sync::Arc::clone(&shared);
+            let max_records = max_records.max(PUMP_CHUNK);
+            let thread = std::thread::Builder::new()
+                .name("journal-pump".into())
+                .spawn(move || pump(&theirs, &mut tail, max_records))
+                .map_err(Error::Thread)?;
+            Ok(Self { shared, thread: Some(thread), high_water: None })
+        }
+
+        fn queue_at(from: (u64, i64)) -> Shared {
+            let queue = Queue {
+                records: VecDeque::new(),
+                journal_id: from.0,
+                start: from.1,
+                next: from.1,
+                applied: None,
+                lost: false,
+                failed: None,
+                closed: false,
+            };
+            std::sync::Arc::new((std::sync::Mutex::new(queue), std::sync::Condvar::new()))
+        }
+
+        /// A direct journal read or recovery may have applied part of the
+        /// backlog already. Leave just the records from its committed cursor.
+        fn align(&self, (id, cursor): (u64, i64)) -> bool {
+            let mut q = self.queue();
+            if id != q.journal_id || !(q.start..=q.next).contains(&cursor) {
+                return false;
+            }
+            while q.records.front().is_some_and(|r| r.usn < cursor) {
+                q.records.pop_front();
+            }
+            q.start = cursor;
+            // A burst's queue gives its memory back once applied.
+            if q.records.is_empty() && q.records.capacity() > 4 * PUMP_CHUNK {
+                q.records.shrink_to(PUMP_CHUNK);
+            }
+            self.shared.1.notify_all();
+            true
+        }
+
+        fn acknowledge_direct(&self, (id, cursor): (u64, i64), previous_feed: u64) {
+            let mut q = self.queue();
+            q.applied = Some((id, cursor));
+            if q.journal_id == id {
+                while q.records.front().is_some_and(|r| r.usn < cursor) {
+                    q.records.pop_front();
+                }
+                q.start = q.start.max(cursor.min(q.next));
+            } else if q.journal_id == previous_feed {
+                // This was already a different journal when direct replay
+                // began. Windows just confirmed that the observer's ID is current.
+                q.records.clear();
+                q.start = q.next;
+            }
+        }
+
+        /// Whether the thread lost records or stopped: reported before
+        /// anything more is applied, whatever is still queued.
+        fn check(&self) -> Result<()> {
+            let mut q = self.queue();
+            if q.lost {
+                return Err(Error::NeedsRescan(Rescan::JournalWrapped));
+            }
+            if let Some(e) = q.failed.take() {
+                q.lost = true;
+                return Err(e.into());
+            }
+            if self.thread.as_ref().is_some_and(std::thread::JoinHandle::is_finished) {
+                q.lost = true;
+                return Err(Error::Thread(std::io::Error::other("the change journal's reader stopped")));
+            }
+            Ok(())
+        }
+
+        /// Waits until the thread has read the journal up to `usn` (its end
+        /// when asked, say), lost records or failed, for at most `limit`.
+        /// Wakes the thread if it's idle.
+        pub fn read_up_to(&self, usn: i64, limit: std::time::Duration) {
+            let deadline = std::time::Instant::now() + limit;
+            let mut q = self.queue();
+            self.shared.1.notify_all();
+            while !q.closed
+                && q.next < usn
+                && !q.lost
+                && q.failed.is_none()
+                && !self.thread.as_ref().is_some_and(std::thread::JoinHandle::is_finished)
+            {
+                let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else { break };
+                q = self.shared.1.wait_timeout(q, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+            }
+        }
+
+        /// How many records are read and not yet applied.
+        pub fn waiting(&self) -> usize {
+            self.queue().records.len()
+        }
+
+        fn queue(&self) -> std::sync::MutexGuard<'_, Queue> {
+            self.shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        /// Copies up to `max` records from the queue. Keep them until their
+        /// cursor is committed. SQLite or a file lookup can fail while the
+        /// volume no longer has the records.
+        fn peek(&self, max: usize, through: Option<i64>) -> Result<Option<Pumped>> {
+            self.check()?;
+            let q = self.queue();
+            if through.is_some_and(|target| q.start > target) {
+                return Err(Error::NeedsRescan(Rescan::JournalWrapped));
+            }
+            if q.records.is_empty() && q.start == q.next {
+                return Ok(None);
+            }
+            let end = through.map_or(q.next, |target| q.next.min(target));
+            if end <= q.start {
+                return Ok(None);
+            }
+            let n = q.records.partition_point(|r| r.usn < end).min(max.max(1));
+            let records = q.records.iter().take(n).cloned().collect();
+            let journal_id = q.journal_id;
+            let start = q.start;
+            // Records follow each other: the position after these is where
+            // the next one starts.
+            let next = q.records.get(n).map_or(end, |r| r.usn.min(end));
+            Ok(Some(Pumped { records, journal_id, start, next }))
+        }
+    }
+
+    /// A [`JournalPump`]'s thread: reads until the pump is dropped or a
+    /// read fails, waiting [`PUMP_IDLE`] when there's nothing new and for
+    /// room when the queue is full.
+    fn pump(shared: &Shared, tail: &mut JournalTail, max_records: usize) {
+        let (lock, wake) = &**shared;
+        let lock_queue = || lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            {
+                let mut q = lock_queue();
+                while q.records.len() >= max_records && !q.closed {
+                    q = wake.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                if q.closed {
+                    return;
+                }
+            }
+            let read = tail.next(false);
+            let mut q = lock_queue();
+            match read {
+                Ok(t) => {
+                    if t.lost {
+                        q.lost = true;
+                        wake.notify_all();
+                        return;
+                    }
+                    let idle = t.records.is_empty();
+                    q.records.extend(t.records);
+                    q.next = tail.position().1;
+                    // For an owner waiting until it has read far enough.
+                    wake.notify_all();
+                    if idle && !q.closed {
+                        drop(wake.wait_timeout(q, PUMP_IDLE).unwrap_or_else(std::sync::PoisonError::into_inner));
+                    }
+                }
+                Err(e) => {
+                    q.failed = Some(e);
+                    wake.notify_all();
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Applies, from `pump`, at most the records queued when it's called
+    /// (so a drive that stays busy can't keep the caller here), in chunks of
+    /// [`PUMP_CHUNK`], each in one transaction with the new position, and
+    /// `after_each` after each. The pump must have started where `reader`
+    /// is, and every chunk must start there too.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_pumped(
+        pump: &JournalPump,
+        reader: &mut Reader,
+        store: &mut Store,
+        volume: &Volume,
+        tree: Tree<'_>,
+        buf: &mut [u8],
+        ch: &mut Changes,
+        keep_going: &impl Fn() -> bool,
+        through: Option<i64>,
+        mut after_each: impl FnMut(&mut Store, &mut [u8]) -> Result<()>,
+    ) -> Result<()> {
+        pump.check()?;
+        let mut budget = pump.waiting().max(1);
+        while budget > 0 && through.is_none_or(|end| reader.cursor < end) && keep_going() {
+            let Some(batch) = pump.peek(budget.min(PUMP_CHUNK), through)? else { break };
+            if batch.journal_id != reader.journal_id {
+                return Err(Error::NeedsRescan(Rescan::JournalReplaced));
+            }
+            if batch.start != reader.cursor {
+                // Not where this tree is: what lies between would be missed.
+                return Err(Error::NeedsRescan(Rescan::JournalWrapped));
+            }
+            budget = budget.saturating_sub(batch.records.len());
+            let empty = batch.records.is_empty();
+            reader.apply_batch(store, volume, tree, buf, ch, &batch.records, batch.next)?;
+            // The live feed may have already moved past this batch. In
+            // that case leave its newer records untouched.
+            pump.align((batch.journal_id, batch.next));
+            ch.dirty.clear();
+            after_each(store, buf)?;
+            if empty {
+                break;
+            }
+        }
+        Ok(())
+    }
 
     /// Brings a finished scan up to date from the change journal.
     pub struct Observer {
@@ -628,12 +1205,9 @@ mod driver {
         volume: Volume,
         cfg: Config,
         root: LocalRoot,
-        journal_id: u64,
-        cursor: i64,
+        reader: Reader,
         /// Directory-listing buffer (for folders entering the tree).
         buf: Vec<u8>,
-        /// Journal read buffer. 64 KiB holds several hundred records.
-        jbuf: Vec<u8>,
         progress: Progress,
     }
 
@@ -654,16 +1228,15 @@ mod driver {
             if root.rules != cfg.rules.fingerprint() {
                 return Err(Error::NeedsRescan(Rescan::RulesChanged));
             }
-            let (journal_id, cursor) = root.journal.ok_or(Error::NeedsRescan(Rescan::NoJournal))?;
+            let bookmark = root.journal.ok_or(Error::NeedsRescan(Rescan::NoJournal))?;
             // The folder may have been renamed since (it's tracked by ID), but
             // its volume is found through the stored path.
-            let volume =
-                Volume::open_containing(Path::new(&root.path)).map_err(|_| Error::NeedsRescan(Rescan::RootGone))?;
-            let same = volume
+            let volume = Volume::open_containing(Path::new(&root.path)).map_err(root_lookup_error)?;
+            let (serial, id) = volume
                 .open_dir_by_id(FileId(root.root_file_id))
                 .and_then(|h| win::file_id(&h))
-                .is_ok_and(|(serial, id)| serial == root.volume_serial && id.0 == root.root_file_id);
-            if !same {
+                .map_err(root_lookup_error)?;
+            if serial != root.volume_serial || id.0 != root.root_file_id {
                 return Err(Error::NeedsRescan(Rescan::RootGone));
             }
             Ok(Self {
@@ -672,9 +1245,7 @@ mod driver {
                 buf: vec![0u8; cfg.buffer_bytes.max(4096)],
                 cfg,
                 root,
-                journal_id,
-                cursor,
-                jbuf: vec![0u8; 64 * 1024],
+                reader: Reader::new(bookmark),
                 progress: Progress::default(),
             })
         }
@@ -682,65 +1253,127 @@ mod driver {
         /// Applies everything the journal recorded up to now, then lists
         /// the folders that entered the tree. Returns what changed.
         pub fn catch_up(&mut self) -> Result<Changes> {
-            let mut ch = Changes::default();
-            self.drain_queue()?;
-            let j = self.volume.query_journal()?;
-            if j.journal_id != self.journal_id {
+            self.catch_up_with(|| true, true)
+        }
+
+        /// Apply journal changes to a search catalog without accumulating its dirty folders.
+        pub fn catch_up_while(&mut self, keep_going: impl Fn() -> bool) -> Result<Changes> {
+            self.catch_up_with(keep_going, false)
+        }
+
+        /// Applies what `pump` has read (started at this observer's
+        /// position), up to the journal's end as it is when called, without
+        /// reading the journal itself: a catch-up after a long stop, such as
+        /// a compaction, whose records the journal may no longer hold. Then
+        /// lists the folders that entered the tree.
+        pub fn catch_up_pumped(&mut self, pump: &JournalPump, keep_going: impl Fn() -> bool) -> Result<Changes> {
+            self.drain_queue(&keep_going)?;
+            // Up to the journal's end as it is now, as `catch_up` reads:
+            // the pump reads on its own time, and may not have yet.
+            let end = self.volume.query_journal()?.next_usn;
+            pump.read_up_to(end, PUMP_CATCH_UP);
+            self.apply_queued(pump, end, &keep_going)
+        }
+
+        /// Replays the live backlog through a fixed position. If the watcher
+        /// fell behind or evicted records, the journal itself may still have
+        /// the gap. Only an actual gap there requires rebuilding the tree.
+        pub fn catch_up_live(&mut self, pump: &JournalPump) -> Result<()> {
+            if pump.align(self.position()) {
+                match self.finish_recovery(pump) {
+                    Ok(()) => return Ok(()),
+                    Err(Error::NeedsRescan(Rescan::JournalWrapped | Rescan::JournalReplaced) | Error::Thread(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            let previous_feed = pump.queue().journal_id;
+            self.catch_up_while(|| true)?;
+            pump.acknowledge_direct(self.position(), previous_feed);
+            Ok(())
+        }
+
+        /// Covers a fixed end position before the sync engine can use the
+        /// recovered tree. Drain a full queue before waiting for the reader.
+        pub fn finish_recovery(&mut self, pump: &JournalPump) -> Result<()> {
+            let journal = self.volume.query_journal()?;
+            if journal.journal_id != self.reader.journal_id || self.reader.cursor > journal.next_usn {
                 return Err(Error::NeedsRescan(Rescan::JournalReplaced));
             }
-            let oldest = j.first_usn.max(j.lowest_valid_usn);
-            if self.cursor < oldest {
-                return Err(Error::NeedsRescan(Rescan::JournalWrapped));
-            }
-            let target = j.next_usn;
-            while self.cursor < target {
-                let read = self.volume.read_journal(self.journal_id, self.cursor, false, &mut self.jbuf);
-                let (next, records) = match read {
-                    Ok((next, recs)) => (next, recs.collect::<std::result::Result<Vec<UsnRecord>, _>>()?),
-                    Err(e) => {
-                        // A read can fail because the journal wrapped or was
-                        // reset meanwhile; say so rather than just failing.
-                        let j = self.volume.query_journal()?;
-                        if j.journal_id != self.journal_id {
-                            return Err(Error::NeedsRescan(Rescan::JournalReplaced));
-                        }
-                        if self.cursor < j.first_usn.max(j.lowest_valid_usn) {
-                            return Err(Error::NeedsRescan(Rescan::JournalWrapped));
-                        }
-                        return Err(e.into());
+            self.drain_queue(&|| true)?;
+            while self.reader.cursor < journal.next_usn {
+                let before = self.reader.cursor;
+                self.apply_queued(pump, journal.next_usn, &|| true)?;
+                if self.reader.cursor == before {
+                    pump.read_up_to(journal.next_usn, PUMP_CATCH_UP);
+                    self.apply_queued(pump, journal.next_usn, &|| true)?;
+                    if self.reader.cursor == before {
+                        return Err(Error::Thread(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "the change journal's reader did not catch up",
+                        )));
                     }
-                };
-                if next <= self.cursor {
+                }
+            }
+            pump.check()
+        }
+
+        fn apply_queued(&mut self, pump: &JournalPump, end: i64, keep_going: &impl Fn() -> bool) -> Result<Changes> {
+            let mut ch = Changes::default();
+            let tree = Tree::new(self.root.root_file_id, &self.cfg, false);
+            let (volume, cfg, progress) = (&self.volume, &self.cfg, &self.progress);
+            apply_pumped(
+                pump,
+                &mut self.reader,
+                &mut self.store,
+                volume,
+                tree,
+                &mut self.buf,
+                &mut ch,
+                keep_going,
+                Some(end),
+                |store, buf| {
+                    // Folders that entered the tree, listed as a catch-up does.
+                    while keep_going() && list_queued(store, volume, cfg, buf, progress)? > 0 {}
+                    Ok(())
+                },
+            )?;
+            Ok(ch)
+        }
+
+        fn catch_up_with(&mut self, keep_going: impl Fn() -> bool, retain_dirty: bool) -> Result<Changes> {
+            let mut ch = Changes::default();
+            self.drain_queue(&keep_going)?;
+            if !keep_going() {
+                return Ok(ch);
+            }
+            let target = self.reader.end(&self.volume)?;
+            while self.reader.cursor < target && keep_going() {
+                let by_id = self.volume.opened_by_id();
+                let tree = Tree::new(self.root.root_file_id, &self.cfg, false);
+                if !self.reader.apply_next(&mut self.store, &self.volume, tree, &mut self.buf, &mut ch)? {
                     break;
                 }
-                ch.records += records.len() as u64;
-                let (volume, rules, root_id) = (&self.volume, &self.cfg.rules, self.root.root_file_id);
-                let by_id = volume.opened_by_id();
-                // Whole listings, per folder, for this batch only.
-                let mut listings: HashMap<u128, Option<Vec<DirEntry>>> = HashMap::new();
-                let buf = &mut self.buf;
-                let mut stat = |l: &Lookup| read_item(volume, l, &mut listings, buf);
-                self.store.try_write(|o| {
-                    apply_records(o, root_id, rules, &records, &mut stat, &mut ch)?;
-                    o.local_set_journal_cursor(next)?;
-                    Ok::<_, Error>(())
-                })?;
                 ch.opened_by_id += self.volume.opened_by_id() - by_id;
-                self.cursor = next;
-                self.drain_queue()?;
+                if !retain_dirty {
+                    ch.dirty.clear();
+                }
+                self.drain_queue(&keep_going)?;
             }
             tracing::debug!(records = ch.records, dirty = ch.dirty.len(), "local tree caught up");
             Ok(ch)
         }
 
-        fn drain_queue(&mut self) -> Result<()> {
-            while list_queued(&mut self.store, &self.volume, &self.cfg, &mut self.buf, &self.progress)? > 0 {}
+        fn drain_queue(&mut self, keep_going: &impl Fn() -> bool) -> Result<()> {
+            while keep_going()
+                && list_queued(&mut self.store, &self.volume, &self.cfg, &mut self.buf, &self.progress)? > 0
+            {
+            }
             Ok(())
         }
 
         /// The journal (id, USN) the tree is current up to.
         pub fn position(&self) -> (u64, i64) {
-            (self.journal_id, self.cursor)
+            (self.reader.journal_id, self.reader.cursor)
         }
 
         pub fn store(&self) -> &Store {
@@ -755,6 +1388,10 @@ mod driver {
         pub fn into_store(self) -> Store {
             self.store
         }
+    }
+
+    fn root_lookup_error(error: win::Error) -> Error {
+        if error.is_busy() { Error::Busy } else { Error::NeedsRescan(Rescan::RootGone) }
     }
 
     /// Reads a volume's change journal record by record from a position
@@ -776,6 +1413,11 @@ mod driver {
     /// One read of a [`JournalTail`].
     #[derive(Debug, Default)]
     pub struct Tailed {
+        /// Journal ID and the position this batch was actually read from,
+        /// including when the reader had to resume at the oldest record.
+        pub start: (u64, i64),
+        /// Position immediately after the batch, in the same journal.
+        pub end: i64,
         pub records: Vec<UsnRecord>,
         /// Records were lost before these (the journal wrapped past the
         /// position, or was replaced).
@@ -788,7 +1430,19 @@ mod driver {
         /// record kept if the journal no longer reaches back that far or
         /// was replaced since. Without `from`, at its end.
         pub fn open(path: &Path, from: Option<(u64, i64)>) -> win::Result<Self> {
+            Self::on_volume(Volume::open_containing(path)?, from)
+        }
+
+        /// Binds a watcher reopening by mount path to the verified volume.
+        pub fn open_on_volume(path: &Path, from: Option<(u64, i64)>, serial: u64) -> Result<Self> {
             let volume = Volume::open_containing(path)?;
+            if volume.serial()? != serial {
+                return Err(Error::NeedsRescan(Rescan::RootGone));
+            }
+            Ok(Self::on_volume(volume, from)?)
+        }
+
+        fn on_volume(volume: Volume, from: Option<(u64, i64)>) -> win::Result<Self> {
             let j = volume.query_journal()?;
             let cursor = match from {
                 Some((id, usn)) if id == j.journal_id => usn.clamp(oldest(&j), j.next_usn),
@@ -816,7 +1470,7 @@ mod driver {
             // fails, but one from position 0 reads from the start silently.
             let j = self.volume.query_journal()?;
             let mut lost = false;
-            if j.journal_id != self.journal_id || self.cursor < oldest(&j) {
+            if j.journal_id != self.journal_id || self.cursor < oldest(&j) || self.cursor > j.next_usn {
                 (self.journal_id, self.cursor, lost) = (j.journal_id, oldest(&j), true);
             }
             let mut retried = false;
@@ -833,15 +1487,18 @@ mod driver {
                     // second failure, is the caller's.
                     Err(e) => {
                         let j = self.volume.query_journal()?;
-                        if retried || (j.journal_id == self.journal_id && self.cursor >= oldest(&j)) {
+                        if retried
+                            || (j.journal_id == self.journal_id && (oldest(&j)..=j.next_usn).contains(&self.cursor))
+                        {
                             return Err(e);
                         }
                         (self.journal_id, self.cursor, lost, retried) = (j.journal_id, oldest(&j), true, true);
                     }
                 }
             };
+            let start = self.position();
             self.cursor = self.cursor.max(next);
-            Ok(Tailed { records, lost })
+            Ok(Tailed { records, lost, start, end: self.cursor })
         }
     }
 
@@ -862,39 +1519,28 @@ mod driver {
         listings: &mut HashMap<u128, Option<Vec<DirEntry>>>,
         buf: &mut [u8],
     ) -> Stat {
+        if l.listing_first
+            && let Some(read) = from_listing(volume, l, listings, buf)
+        {
+            return read;
+        }
         for name in &l.names {
             match volume.listed_in(l.parent, name, l.id) {
                 Ok(Some(e)) => return Stat::Found(e),
                 Ok(None) => {}
                 // The folder itself went: so did the item, from there.
                 Err(e) if e.is_not_found() => return Stat::Gone,
+                Err(e) if e.is_busy() => return Stat::Busy,
                 Err(e) => {
                     tracing::debug!(error = %e, "a changed item's folder could not be read");
                     return Stat::Unreadable;
                 }
             }
         }
-        if l.list_whole {
-            // The store's count can be behind the folder (filled since):
-            // the listing stops past the bound too, and the folder then
-            // counts as large for the rest of the batch.
-            let listed = listings.entry(l.parent.0).or_insert_with(|| {
-                let mut out = Vec::new();
-                match volume
-                    .open_dir_by_id(l.parent)
-                    .and_then(|h| win::list_dir_upto(&h, buf, &mut out, LIST_WHOLE_MAX))
-                {
-                    Ok(true) => Some(out),
-                    Ok(false) => None,
-                    Err(e) => {
-                        tracing::debug!(error = %e, "a changed item's folder could not be listed");
-                        None
-                    }
-                }
-            });
-            if let Some(entries) = listed {
-                return entries.iter().find(|e| e.file_id == l.id).map_or(Stat::Gone, |e| Stat::Found(e.clone()));
-            }
+        if !l.listing_first
+            && let Some(read) = from_listing(volume, l, listings, buf)
+        {
+            return read;
         }
         // Only if it's still in the record's folder: one that moved since
         // has a later record, which places it; stored here, it would be
@@ -902,11 +1548,47 @@ mod driver {
         match volume.stat_in(l.id, l.parent) {
             Ok(Some(e)) => as_listed(volume, l.parent, e),
             Ok(None) => Stat::Gone,
+            Err(e) if e.is_busy() => Stat::Busy,
             Err(e) => {
                 tracing::debug!(error = %e, "changed item could not be read");
                 Stat::Unreadable
             }
         }
+    }
+
+    /// The item as `l.parent`'s whole listing has it, listed once per batch
+    /// (in `listings`); `None` when the folder isn't to be listed, or its
+    /// listing stopped past `l.list_upto` entries: the store's count can be
+    /// behind the folder (filled since), and the folder then counts as large
+    /// for the rest of the batch.
+    fn from_listing(
+        volume: &Volume,
+        l: &Lookup,
+        listings: &mut HashMap<u128, Option<Vec<DirEntry>>>,
+        buf: &mut [u8],
+    ) -> Option<Stat> {
+        if l.list_upto == 0 {
+            return None;
+        }
+        let listed = match listings.entry(l.parent.0) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let mut out = Vec::new();
+                let read =
+                    volume.open_dir_by_id(l.parent).and_then(|h| win::list_dir_upto(&h, buf, &mut out, l.list_upto));
+                entry.insert(match read {
+                    Ok(true) => Some(out),
+                    Ok(false) => None,
+                    Err(e) if e.is_busy() => return Some(Stat::Busy),
+                    Err(e) => {
+                        tracing::debug!(error = %e, "a changed item's folder could not be listed");
+                        None
+                    }
+                })
+            }
+        };
+        let entries = listed.as_ref()?;
+        Some(entries.iter().find(|e| e.file_id == l.id).map_or(Stat::Gone, |e| Stat::Found(e.clone())))
     }
 
     /// A cloud placeholder folder read by ID, with the attributes its
@@ -926,6 +1608,7 @@ mod driver {
         match volume.listed_in(parent, &e.name, e.file_id) {
             Ok(Some(l)) => Stat::Found(DirEntry { attributes: l.attributes, reparse_tag: l.reparse_tag, ..e }),
             Ok(None) => Stat::Unreadable,
+            Err(e) if e.is_busy() => Stat::Busy,
             Err(err) => {
                 tracing::debug!(error = %err, "a cloud folder's listing entry could not be read");
                 Stat::Unreadable
@@ -939,6 +1622,60 @@ mod driver {
         #![allow(clippy::unwrap_used)]
         use super::*;
         use oneup_ntfs::record::reason;
+
+        #[test]
+        fn the_live_backlog_bounds_the_queue_and_rejects_gaps_and_old_journals() {
+            let (pump, feed) = JournalPump::live(2);
+            assert!(!pump.needs_replay());
+            let record = |usn| UsnRecord {
+                major_version: 2,
+                file_id: FileId(1),
+                parent_id: FileId(2),
+                usn,
+                timestamp: 0,
+                reason: reason::FILE_CREATE,
+                source_info: 0,
+                attributes: 0,
+                name: None,
+                name_lossy: false,
+            };
+            feed.publish(&Tailed {
+                start: (7, 10),
+                end: 40,
+                records: vec![record(10), record(20), record(30)],
+                lost: false,
+            });
+            assert_eq!(pump.waiting(), 2);
+            assert!(pump.needs_replay());
+            assert!(!pump.align((7, 10)), "the earliest record was evicted");
+            assert!(pump.align((7, 30)), "recovery can advance the committed position");
+            let batch = pump.peek(1, None).unwrap().unwrap();
+            assert_eq!((batch.journal_id, batch.start, batch.next), (7, 30, 40));
+            assert_eq!(batch.records, [record(30)]);
+            assert!(pump.align((7, 30)), "a failed commit can retry from its original position");
+            assert_eq!(pump.peek(1, None).unwrap().unwrap().records, [record(30)]);
+            assert!(pump.peek(1, Some(30)).unwrap().is_none(), "records at the fixed end wait");
+
+            feed.publish(&Tailed { start: (8, 10), end: 20, records: vec![record(10)], lost: true });
+            assert!(!pump.align((7, 40)), "an in-flight commit cannot discard the replacement journal");
+            assert!(!pump.align((8, 9)), "the missing records cannot be replayed");
+            assert!(pump.align((8, 10)));
+            assert_eq!(pump.peek(2, None).unwrap().unwrap().records, [record(10)], "keep the first valid batch");
+            assert!(pump.align((8, 20)));
+            assert!(pump.peek(2, None).unwrap().is_none(), "a committed batch can be discarded");
+            assert!(!pump.needs_replay());
+            feed.publish(&Tailed { start: (8, 20), end: 30, records: vec![record(20)], lost: false });
+            let batch = pump.peek(2, None).unwrap().unwrap();
+            assert_eq!((batch.journal_id, batch.start, batch.next), (8, 20, 30));
+            assert!(pump.needs_replay(), "prioritize reads while there's still room");
+            pump.acknowledge_direct((8, 50), 8);
+            assert!(!pump.needs_replay(), "direct replay committed beyond the delayed feed");
+            feed.publish(&Tailed { start: (8, 30), end: 40, records: vec![record(30)], lost: false });
+            assert!(!pump.needs_replay(), "the delayed feed cannot refill the queue with applied records");
+            feed.publish(&Tailed { start: (8, 40), end: 60, records: vec![record(40), record(50)], lost: false });
+            let batch = pump.peek(2, None).unwrap().unwrap();
+            assert_eq!((batch.start, batch.next, batch.records), (50, 60, vec![record(50)]));
+        }
 
         fn temp(name: &str) -> std::path::PathBuf {
             let dir = std::env::temp_dir().join(format!("oneup-tail-{name}-{}", std::process::id()));
@@ -1021,7 +1758,7 @@ mod driver {
             let (a, b) = (FileId(file_id(&dir.join("a"))), FileId(file_id(&dir.join("b"))));
             let id = FileId(file_id(&dir.join("b").join("new.txt")));
             let read = |parent| {
-                let l = Lookup { id, parent, names: Vec::new(), list_whole: false };
+                let l = Lookup { id, parent, names: Vec::new(), list_upto: 0, listing_first: false };
                 read_item(&volume, &l, &mut HashMap::new(), &mut vec![0u8; 64 * 1024])
             };
             // The record said `a`; it's in `b` now. Opened by ID, it's
@@ -1030,6 +1767,32 @@ mod driver {
             assert_eq!(read(a), Stat::Gone);
             assert!(matches!(read(b), Stat::Found(e) if e.name == "new.txt"));
             assert_eq!(volume.opened_by_id(), 3);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// A folder that holds more than a lookup's bound (it filled since
+        /// the store last counted it) isn't read from a listing: the listing
+        /// stops past the bound, then the item's names are tried, and only
+        /// an item none of them finds is opened by ID.
+        #[test]
+        fn a_listing_stops_past_its_bound() {
+            let dir = temp("bound");
+            for i in 0..10 {
+                std::fs::write(dir.join(format!("f{i}")), b"x").unwrap();
+            }
+            let volume = Volume::open_containing(&dir).unwrap();
+            let (parent, id) = (FileId(file_id(&dir)), FileId(file_id(&dir.join("f3"))));
+            let read = |list_upto, names: &[&str]| {
+                let names = names.iter().map(|n| n.to_string()).collect();
+                let l = Lookup { id, parent, names, list_upto, listing_first: true };
+                read_item(&volume, &l, &mut HashMap::new(), &mut vec![0u8; 64 * 1024])
+            };
+            assert!(matches!(read(64, &[]), Stat::Found(e) if e.name == "f3"));
+            assert_eq!(volume.opened_by_id(), 0, "found in the listing");
+            assert!(matches!(read(2, &["f3"]), Stat::Found(e) if e.name == "f3"));
+            assert_eq!(volume.opened_by_id(), 0, "past the bound: found by its name");
+            assert!(matches!(read(2, &[]), Stat::Found(e) if e.name == "f3"));
+            assert_eq!(volume.opened_by_id(), 1, "past the bound, no name: opened by ID");
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -1178,6 +1941,33 @@ mod tests {
         assert!(s.read(|o| o.local_only_hash_get(4, 0, 5)).unwrap().is_some(), "only its attributes");
     }
 
+    #[test]
+    fn a_data_write_with_the_same_stamp_invalidates_a_pending_upload_recheck() {
+        let mut s = tree();
+        s.write(|o| {
+            let b = o.synced_get(1)?.unwrap();
+            o.synced_put(&Base { local_mtime: oneup_sync::STAMP_UNKNOWN, ..b })?;
+            o.local_hash_put(4, 0, 5, &[1; 20])
+        })
+        .unwrap();
+        apply(&mut s, &[rec(4, ROOT_ID, reason::DATA_OVERWRITE)], &[entry(4, "b.txt", 0, 0)]);
+        assert_eq!(s.read(|o| o.local_hash_get(4, 0, 5)).unwrap(), None);
+    }
+
+    #[test]
+    fn rebuilding_after_a_gap_invalidates_a_pending_upload_recheck() {
+        let mut s = rescanned(&[]);
+        s.write(|o| {
+            let b = o.synced_get(1)?.unwrap();
+            o.synced_put(&Base { local_mtime: oneup_sync::STAMP_UNKNOWN, ..b })?;
+            o.local_hash_put(4, 0, 5, &[1; 20])?;
+            let root = o.local_root()?.unwrap();
+            o.local_begin(&root, &row(ROOT_ID, 0, "", LocalKind::Root))
+        })
+        .unwrap();
+        assert_eq!(s.read(|o| o.local_hash_get(4, 0, 5)).unwrap(), None);
+    }
+
     /// "Free up space" or "Always keep on this device" on the synced
     /// folder itself reaches its row; its other attributes and the rest
     /// of the tree stay as they were.
@@ -1224,30 +2014,82 @@ mod tests {
     #[test]
     fn items_are_looked_up_under_their_stored_and_freed_names() {
         let mut s = tree();
-        // An edit; a save that renamed new file 6 over b.txt (4); a save
-        // that moved a.txt (3) aside to `~old` first, then renamed 7 in.
+        let names = |asked: &[Lookup], id: u128| asked.iter().find(|l| l.id.0 == id).map(|l| l.names.clone()).unwrap();
+        // One item to read per folder in each batch: its names come first.
+        // An edit:
+        let (_, asked) = apply_seen(&mut s, &[rec(2, ROOT_ID, reason::BASIC_INFO_CHANGE)], &[entry(2, "docs", DIR, 0)]);
+        assert_eq!(names(&asked, 2)[0], "docs", "its stored name first");
+        // A save that renamed new file 6 over b.txt (4):
         let (_, asked) = apply_seen(
             &mut s,
             &[
-                rec(2, ROOT_ID, reason::BASIC_INFO_CHANGE),
                 rec(6, ROOT_ID, reason::FILE_CREATE),
                 rec(4, ROOT_ID, reason::FILE_DELETE),
                 rec(6, ROOT_ID, reason::RENAME_NEW_NAME),
+            ],
+            &[entry(2, "docs", DIR, 0), entry(6, "b.txt", 0, 2)],
+        );
+        assert_eq!(names(&asked, 6), ["b.txt"], "the name b.txt gave up");
+        // A save that moved a.txt (3) aside to `~old` first, then renamed 7 in:
+        let (_, asked) = apply_seen(
+            &mut s,
+            &[
                 rec(3, 2, reason::RENAME_OLD_NAME),
                 rec(3, 2, reason::RENAME_NEW_NAME),
                 rec(7, 2, reason::RENAME_NEW_NAME),
                 rec(3, 2, reason::FILE_DELETE),
-                rec(8, ROOT_ID, reason::FILE_CREATE),
             ],
-            &[entry(2, "docs", DIR, 0), entry(6, "b.txt", 0, 2), entry(7, "a.txt", 0, 3), entry(8, "new.txt", 0, 1)],
+            &[entry(2, "docs", DIR, 0), entry(6, "b.txt", 0, 2), entry(7, "a.txt", 0, 3)],
         );
-        let names = |id: u128| asked.iter().find(|l| l.id.0 == id).map(|l| l.names.clone()).unwrap();
-        assert_eq!(names(2)[0], "docs", "its stored name first");
-        assert_eq!(names(6), ["b.txt"], "the name b.txt gave up");
-        assert_eq!(names(7), ["a.txt"]);
-        assert!(names(8).contains(&"b.txt".to_string()) && asked.iter().all(|l| l.list_whole));
+        assert_eq!(names(&asked, 7), ["a.txt"]);
+        assert!(asked.iter().all(|l| l.list_upto == LIST_WHOLE_MAX && !l.listing_first));
         assert_eq!(path(&s, 6).as_deref(), Some("/b.txt"));
         assert_eq!(path(&s, 7).as_deref(), Some("/docs/a.txt"));
+    }
+
+    /// A build writes each output anew beside the old one and deletes that
+    /// one: the folder's listing serves all its new items, by ID, rather
+    /// than each trying the names the old outputs gave up.
+    #[test]
+    fn several_items_of_a_folder_are_read_from_one_listing() {
+        let mut s = tree();
+        s.write(|o| {
+            for i in 0..3 {
+                o.local_update(&row(100 + i, 2, &format!("old{i}.rlib"), LocalKind::File))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let mut records = Vec::new();
+        for i in 0..3 {
+            records.push(rec(200 + i, 2, reason::FILE_CREATE | reason::DATA_EXTEND | reason::CLOSE));
+            records.push(rec(100 + i, 2, reason::FILE_DELETE | reason::CLOSE));
+        }
+        let live: Vec<DirEntry> = (0..3).map(|i| entry(200 + i, &format!("new{i}.rlib"), 0, 1)).collect();
+        let (ch, asked) = apply_seen(&mut s, &records, &live);
+        assert_eq!(asked.len(), 3);
+        assert!(asked.iter().all(|l| l.listing_first && l.list_upto == 3 * LIST_WHOLE_MAX), "{asked:?}");
+        assert_eq!((ch.created, ch.deleted), (3, 3));
+        assert_eq!(path(&s, 202).as_deref(), Some("/docs/new2.rlib"));
+    }
+
+    /// A folder too large for one item's listing is listed for several.
+    #[test]
+    fn a_large_folder_with_several_changes_is_listed_once() {
+        let mut s = tree();
+        s.write(|o| {
+            for i in 0..=LIST_WHOLE_MAX as u128 {
+                o.local_update(&row(1000 + i, 2, &format!("f{i}"), LocalKind::File))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let (_, asked) = apply_seen(
+            &mut s,
+            &[rec(9, 2, reason::FILE_CREATE), rec(10, 2, reason::FILE_CREATE)],
+            &[entry(9, "n9", 0, 1), entry(10, "n10", 0, 1)],
+        );
+        assert!(asked.iter().all(|l| l.listing_first && l.list_upto == 2 * LIST_WHOLE_MAX), "{asked:?}");
     }
 
     #[test]
@@ -1265,7 +2107,7 @@ mod tests {
             &[rec(9, 2, reason::FILE_CREATE), rec(10, ROOT_ID, reason::FILE_CREATE)],
             &[entry(9, "n9", 0, 1), entry(10, "n10", 0, 1)],
         );
-        assert_eq!(asked.iter().map(|l| (l.id.0, l.list_whole)).collect::<Vec<_>>(), [(9, false), (10, true)]);
+        assert_eq!(asked.iter().map(|l| (l.id.0, l.list_upto)).collect::<Vec<_>>(), [(9, 0), (10, LIST_WHOLE_MAX)]);
     }
 
     #[test]
@@ -1332,6 +2174,87 @@ mod tests {
         assert_eq!(ch.left, 1);
     }
 
+    /// A drive catalog leaves vaults and data folders out by ID. Changed
+    /// name rules must not bring one back, and a folder that becomes
+    /// protected leaves the tree without a rescan.
+    #[test]
+    fn reapplied_rules_keep_folders_left_out_by_id() {
+        let mut s = Store::open_in_memory().unwrap();
+        let root = oneup_store::LocalRoot {
+            path: r"\\?\T:\".into(),
+            volume_serial: 1,
+            root_file_id: ROOT_ID,
+            rules: ExcludeSet::none().with_folder_ids(vec![2]).fingerprint(),
+            journal: Some((1, 0)),
+            started_at_ms: 0,
+            finished_at_ms: None,
+            sync_root_provider: None,
+        };
+        s.write(|o| {
+            o.local_begin(&root, &row(ROOT_ID, 0, "", LocalKind::Root))?;
+            o.local_update(&LocalRow { skip: Skip::Excluded, ..row(2, ROOT_ID, "Vault", LocalKind::Folder) })?;
+            o.local_update(&row(5, ROOT_ID, "Work", LocalKind::Folder))?;
+            o.local_update(&row(6, 5, "plan.txt", LocalKind::File))?;
+            o.local_dequeue(ROOT_ID)?;
+            o.local_finish(1)
+        })
+        .unwrap();
+        // Another name rule, the vault still protected, and Work newly so.
+        let rules = ExcludeSet::from_names(["node_modules"]).with_folder_ids(vec![2, 5]);
+        let done = s.write(|o| reapply_rules(o, &rules)).unwrap().unwrap();
+        assert_eq!((done.excluded, done.included), (1, 0));
+        s.read(|o| {
+            assert_eq!(o.local_get(2)?.map(|r| r.skip), Some(Skip::Excluded));
+            assert_eq!(o.local_get(5)?.map(|r| r.skip), Some(Skip::Excluded));
+            assert!(o.local_get(6)?.is_none(), "what was below a protected folder goes");
+            assert!(!o.local_is_queued(2)?);
+            assert_eq!(o.local_root()?.map(|r| r.rules), Some(rules.fingerprint()));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// [`apply`] while a scan runs that still has `queued` to list.
+    fn apply_scanning(s: &mut Store, queued: &[u128], records: &[UsnRecord], live: &[DirEntry]) -> Changes {
+        s.write(|o| queued.iter().try_for_each(|&id| o.local_enqueue(id, 1))).unwrap();
+        let mut ch = Changes::default();
+        let mut stat = |l: &Lookup| live.iter().find(|e| e.file_id == l.id).cloned().map_or(Stat::Gone, Stat::Found);
+        let tree = Tree { root_id: ROOT_ID, rules: &ExcludeSet::dev(), scanning: true, check_plaintext_writes: true };
+        s.try_write(|o| super::apply(o, tree, records, &mut stat, &mut ch)).unwrap();
+        assert!(s.read(|o| o.check_invariants()).unwrap().is_empty());
+        ch
+    }
+
+    #[test]
+    fn while_scanning_records_change_only_folders_already_listed() {
+        let mut s = tree();
+        // docs is still queued. Created in it: new.txt. Moved into it from
+        // the listed root: b.txt. Created in the root: c.txt.
+        let ch = apply_scanning(
+            &mut s,
+            &[2],
+            &[rec(5, 2, reason::FILE_CREATE), rec(4, 2, reason::RENAME_NEW_NAME), rec(6, ROOT_ID, reason::FILE_CREATE)],
+            &[entry(5, "new.txt", 0, 1), entry(4, "b.txt", 0, 0), entry(6, "c.txt", 0, 1)],
+        );
+        assert_eq!(path(&s, 5), None, "the scan stores it when it lists docs");
+        assert_eq!(path(&s, 4), None, "out of the listed part until the scan lists docs");
+        assert_eq!(path(&s, 6).as_deref(), Some("/c.txt"));
+        assert_eq!((ch.created, ch.left, ch.evidence), (1, 1, 0));
+        assert!(s.read(|o| o.local_is_queued(2)).unwrap(), "docs is still the scan's to list");
+    }
+
+    #[test]
+    fn while_scanning_a_queued_folder_renamed_to_an_excluded_name_is_not_listed() {
+        let mut s = tree();
+        apply_scanning(&mut s, &[2], &[rec(2, ROOT_ID, reason::RENAME_NEW_NAME)], &[entry(2, "node_modules", DIR, 0)]);
+        s.read(|o| {
+            assert_eq!(o.local_get(2)?.map(|r| r.skip), Some(Skip::Excluded));
+            assert!(!o.local_is_queued(2)?);
+            Ok(())
+        })
+        .unwrap();
+    }
+
     #[test]
     fn deleting_the_root_requires_a_rescan_and_changes_nothing() {
         let mut s = tree();
@@ -1340,6 +2263,16 @@ mod tests {
         let r = s.try_write(|o| apply_records(o, ROOT_ID, &ExcludeSet::dev(), &records, &mut |_| Stat::Gone, &mut ch));
         assert!(matches!(r, Err(Error::NeedsRescan(Rescan::RootGone))));
         assert!(s.read(|o| o.local_get(4)).unwrap().is_some(), "the batch was rolled back");
+    }
+
+    #[test]
+    fn a_busy_item_rolls_back_its_journal_batch() {
+        let mut s = tree();
+        let mut ch = Changes::default();
+        let records = [rec(4, ROOT_ID, reason::FILE_DELETE), rec(10, ROOT_ID, reason::FILE_CREATE)];
+        let r = s.try_write(|o| apply_records(o, ROOT_ID, &ExcludeSet::dev(), &records, &mut |_| Stat::Busy, &mut ch));
+        assert!(matches!(r, Err(Error::Busy)));
+        assert!(s.read(|o| o.local_get(4)).unwrap().is_some(), "the previous record rolled back too");
     }
 
     const JOURNAL: u64 = 7;
@@ -1428,6 +2361,31 @@ mod tests {
         assert_eq!(note_seen_deletes(&mut s, &log).unwrap(), 1);
         assert_eq!(seen(&s, 4), Seen::Deleted);
         assert!(log.is_empty(), "acted on");
+    }
+
+    #[test]
+    fn recovery_keeps_the_watchers_deletes_beyond_its_cursor() {
+        let mut store = rescanned(&[4]);
+        let log = SeenDeletes::new();
+        log.saw(JOURNAL, 1100, 4);
+        assert_eq!(note_seen_deletes(&mut store, &log).unwrap(), 0);
+        assert_eq!(seen(&store, 4), Seen::Missing);
+        assert_eq!(log.ids(JOURNAL), [4]);
+        store.write(|o| o.local_set_journal_cursor(1200)).unwrap();
+        assert_eq!(note_seen_deletes(&mut store, &log).unwrap(), 1);
+        assert_eq!(seen(&store, 4), Seen::Deleted);
+    }
+
+    #[test]
+    fn recent_deletes_are_recovered_before_the_lookup_worker_finishes() {
+        let mut store = rescanned(&[4]);
+        let log = SeenDeletes::new();
+        let records = [rec(4, ROOT_ID, reason::FILE_DELETE), rec(40, ROOT_ID, reason::FILE_DELETE)];
+        log.capture(JOURNAL, &records);
+        assert!(log.ids(JOURNAL).is_empty(), "the worker has not checked any IDs");
+        assert_eq!(note_seen_deletes(&mut store, &log).unwrap(), 1);
+        assert_eq!(seen(&store, 4), Seen::Deleted);
+        assert!(log.is_empty());
     }
 
     #[test]

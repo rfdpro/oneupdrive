@@ -17,7 +17,7 @@ Everything about what syncs, in one place.
 * **Along the top, one tab per synced folder**: your main folder, each extra folder or backup, and each encrypted vault (marked *stopped* or *locked* when it isn't running). **Add** syncs another folder, backs up a PC folder (Desktop, Documents, Pictures…), syncs a folder shared with you, or creates or adds an encrypted vault. See [More folders, backups, shared folders and accounts](folders.md) and [Encrypted vaults](vaults.md).
 * **All files**: the folder's contents as a tree, on this PC and in OneDrive together, each with a box (ticked: it syncs; unticked: excluded; partly ticked: something inside is excluded; untick to exclude it, after a summary of what stops syncing, see [Choosing what syncs](excluding-files.md#ticking-and-unticking-in-the-file-tree)) and its status: *Synced*, *Online-only*, *Always on this PC*, *Uploading*, *Downloading*, *Excluded*, *Paused*, or *Synced separately* (a folder that another tab syncs). Select **Name**, **Status** or **Size** above the list to sort by it (again to reverse); a folder's size is everything inside it, so sorting by size shows what takes the most room. Use the arrow keys to move around the tree, the right and left arrows to open and close folders, and Space to tick or untick (see [Keyboard, screen readers and contrast themes](#keyboard-screen-readers-and-contrast-themes)).
 * **Right-click** an item (or press the menu key) for quick actions: open it, show it in File Explorer, **Exclude…** or **Sync again**, **Pause syncing**, **Always keep on this PC** or **Make online-only**, **Sync this first** (while it's waiting to sync), get a link for viewers or editors, its version history, and why it syncs.
-* **Search by name**, above the file list, searches the selected synced folder or OneDrive. Open **Filters** to change the scope, narrow results to files or folders, or turn on **Regex**. See [Finding files](search.md).
+* **Search by name**, above the file list, searches the selected synced folder or OneDrive. Open **Filters** to match names or paths, narrow and sort results, or save a search. Right-click a folder and choose **Search within this folder** to narrow the scope. See [Finding files](search.md).
 * **Duplicates**: files with the same content, the groups that free the most space first, each copy marked where it is (and when it's in a vault, another folder pair, outside the synced folder or excluded); **Hash** compares files only on this PC too; tick copies and **Remove** to preview and hand the removal to OneUpDrive, then **Approve** it. See [Duplicates](files-on-demand.md#duplicates).
 * **Exclude**: everything that keeps things from syncing, each with a way to undo it: the ready-made lists (developer folders, temporary files, system clutter), what you excluded yourself, exceptions, paused folders (and **Pause a folder…**) and `.oneupignore` files. **Suggestions** lists the largest and busiest folders, each with **Exclude**. With Files On-Demand, **Always on this PC** lists your pin rules (see [Files On-Demand](files-on-demand.md#always-keeping-files-by-rule)). When OneDrive still has excluded items, **Still in OneDrive** offers **Remove from OneDrive**. **Databases**: **Wait for programs to close databases**, the database presets, your own database patterns (**Add**, **Remove**), the databases waiting now and why, and Outlook data files and virtual disks with **Exclude** and **Keep syncing** (see [Databases](databases.md)). **Rules as text** has your rules as lines like a `.gitignore` file, the sync order as text, and what happens to OneDrive's copies of excluded items. See [Choosing what syncs](excluding-files.md).
 
@@ -25,7 +25,7 @@ Switching synced folders shows only that folder's files and settings, even when 
 
 On the right, the details of what you selected:
 
-* **Share**, beside the name: point at it (or select it) for **Get link for viewers** or **Get link for editors** (the link is copied).
+* **Share**, beside the name, offers **Copy OneDrive view link** and **Copy OneDrive edit link** for items you've synced to OneDrive. For a file stored on this PC, it also offers **Send a file**. [Send a file](versions-and-sharing.md#send-a-file)
 * **Sync**: **Sync this file/folder** on or off (off excludes it: it stays where it is, here and in OneDrive, and nothing here is uploaded any more; changes made in OneDrive still come here; nothing is deleted), **Pause this folder** (changes wait until you resume it), and **Sync order** (first, normal or last when a lot is waiting).
 * **On this PC** (with Files On-Demand): **Always keep** or **Online-only**.
 * **Versions**: earlier versions in OneDrive, to **Open** a copy or **Restore** one. See [Earlier versions and sharing](versions-and-sharing.md).
@@ -78,8 +78,9 @@ What you share in OneDrive, and who can open it. **Refresh** asks OneDrive again
 The window reuses recent Sharing results. Select **Refresh** to check OneDrive again.
 
 ## Recovery
-Every way to get something back, explained in [Getting things back](recovery.md):
-* **Rewind a folder**: pick a folder and a moment, **Preview** what would change, **Rewind**, then **Approve** (it waits for that, as a safety stop).
+Choose the tab that matches what you want back. Details are in [Getting things back](recovery.md).
+
+* **Rewind a folder** uses **Preview**, **Continue**, and **Approve** to review and start a folder rewind. **Refresh** checks its progress.
 * **Conflicts**: files changed on both sides, kept as two copies, side by side with which is newer: **Keep original**, **Keep copy** or **Keep both**.
 * **Kept on this PC**: the version store, with **Restore**.
 * **OneDrive versions**: a file's versions in OneDrive, with **Open** and **Restore**.

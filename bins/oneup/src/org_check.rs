@@ -4,13 +4,16 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use oneup_app::org_profile::OrgProfileStore;
+use oneup_app::org_read::{inventory_root, require_drive, safe_error, shared_token_store};
 use oneup_graph::auth::{AuthAuthority, EphemeralTokenStore, OrganizationalUserId, TenantId};
+use oneup_graph::client::OrganizationalOfficeItem;
 use oneup_graph::model::{CollectionPage, DriveKind};
 use oneup_graph::{Aimd, Auth, Graph, TokenStore};
 use serde_json::{Value, json};
 
 mod inventory;
 mod verify_file;
+mod write_check;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -67,13 +70,41 @@ enum Check {
         #[arg(long)]
         folder_id: Option<String>,
     },
-    /// Check cloud metadata for opening an Office file
-    Office { drive_id: String, item_id: String },
+    /// Check or open an Office file in the cloud
+    Office {
+        drive_id: String,
+        item_id: String,
+        /// Open the verified document in Office or the browser
+        #[arg(long, value_enum)]
+        open_in: Option<OfficeLaunch>,
+    },
+    /// Test the sync engine's writes on synthetic content in a dedicated lab
+    #[command(name = "write-check")]
+    Writes(write_check::Args),
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum OfficeLaunch {
+    Desktop,
+    Browser,
+}
+
+impl OfficeLaunch {
+    fn address(self, item: &OrganizationalOfficeItem, handler: &str) -> Result<String> {
+        match self {
+            Self::Desktop => {
+                let url = item.web_dav_url().context("No verified desktop Office address is available.")?;
+                Ok(format!("{handler}:ofe|u|{url}"))
+            }
+            Self::Browser => Ok(item.web_url().context("No verified browser address is available.")?.to_string()),
+        }
+    }
 }
 
 impl Check {
     fn scope(&self) -> &'static str {
         match self {
+            Self::Writes(_) => "Files.ReadWrite.All Sites.ReadWrite.All offline_access",
             Self::Drive => oneup_graph::auth::READ_ONLY_SCOPE,
             Self::Sites { .. } | Self::Libraries { .. } => "Sites.Read.All offline_access",
             Self::Folder { .. }
@@ -86,10 +117,17 @@ impl Check {
 }
 
 pub async fn run(client_id: Option<&str>, args: &Args) -> Result<()> {
+    if matches!(args.check, Check::Office { open_in: Some(_), .. }) && (args.user.is_none() || args.forget) {
+        bail!("Opening an Office file requires --user and cannot be combined with --forget.");
+    }
+    if matches!(&args.check, Check::Writes(check) if check.run && (args.sign_in || args.forget)) {
+        bail!("Sign in to the lab profile in a separate command before running write checks.");
+    }
     if args.profile.is_none() {
         match args.check {
             Check::Inventory { .. } => bail!("inventory requires --profile and --user"),
             Check::VerifyFile { .. } => bail!("verify-file requires --profile and --user"),
+            Check::Writes(_) => bail!("write-check requires --profile and --user"),
             _ => {}
         }
     }
@@ -118,7 +156,7 @@ pub async fn run(client_id: Option<&str>, args: &Args) -> Result<()> {
         None => None,
     };
     let store: Box<dyn TokenStore> = match &profile {
-        Some(profile) => Box::new(SharedProfile(Arc::clone(profile))),
+        Some(profile) => shared_token_store(profile),
         None => Box::new(EphemeralTokenStore::default()),
     };
     if args.forget {
@@ -127,14 +165,24 @@ pub async fn run(client_id: Option<&str>, args: &Args) -> Result<()> {
         return Ok(());
     }
     let http = oneup_app::setup::http()?;
+    let pilot_account =
+        args.profile.as_ref().zip(args.user.as_ref()).map(|(profile, user)| oneup_app::org_pilot::Account {
+            client: client_id.clone(),
+            tenant: args.tenant.to_string(),
+            user: user.to_string(),
+            profile: profile.clone(),
+        });
     let auth = match &args.user {
         Some(user) => Auth::new_for_organizational_user(client_id, &scope, store, args.tenant.clone(), user.clone()),
         None => Auth::new_with_authority(client_id, &scope, store, AuthAuthority::Tenant(args.tenant.clone())),
     }?;
     if args.profile.is_none() || args.sign_in {
-        sign_in(&auth).await?;
+        oneup_app::organization::sign_in(&auth).await?;
     }
     let graph = Graph::new(http, Arc::new(auth), Aimd::new(1, 1));
+    if let Check::Writes(check) = &args.check {
+        return write_check::run(graph, check, pilot_account).await;
+    }
     let mut output = std::io::stdout().lock();
     match &args.check {
         Check::Inventory { drive_id } => {
@@ -149,46 +197,11 @@ pub async fn run(client_id: Option<&str>, args: &Args) -> Result<()> {
     }
 }
 
-struct SharedProfile(Arc<OrgProfileStore>);
-
-impl TokenStore for SharedProfile {
-    fn load(&self) -> oneup_graph::Result<Option<String>> {
-        self.0.load()
-    }
-
-    fn save(&self, refresh_token: &str) -> oneup_graph::Result<()> {
-        self.0.save(refresh_token)
-    }
-
-    fn clear(&self) -> oneup_graph::Result<()> {
-        self.0.clear()
-    }
-
-    fn note_refused(&self, refused: bool) -> oneup_graph::Result<()> {
-        self.0.note_refused(refused)
-    }
-}
-
 fn profile_name(value: &str) -> Result<String, &'static str> {
     if value.is_empty() || value.len() > 40 || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return Err("use 1 to 40 letters, digits, or hyphens for the lab profile name");
     }
     Ok(value.to_ascii_lowercase())
-}
-
-async fn sign_in(auth: &Auth) -> Result<()> {
-    eprintln!("In the browser, sign in with the dedicated work or school test account.");
-    let (failed_to_open, failed) = tokio::sync::oneshot::channel();
-    let launch = |url: &str| {
-        if let Err(e) = std::process::Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", url]).spawn() {
-            let _ = failed_to_open.send(e);
-        }
-    };
-    tokio::select! {
-        signed_in = auth.sign_in_with_browser(true, launch) => signed_in.map_err(safe_error)?,
-        Ok(e) = failed => return Err(e).context("opening the browser"),
-    }
-    Ok(())
 }
 
 async fn check(graph: &Graph, check: &Check, pages: u8, output: &mut impl std::io::Write) -> Result<()> {
@@ -233,7 +246,7 @@ async fn check(graph: &Graph, check: &Check, pages: u8, output: &mut impl std::i
             .await?;
         }
         Check::Folder { drive_id, folder_id } => {
-            require_organizational_drive(graph, drive_id).await?;
+            require_drive(graph, drive_id).await?;
             let folder_id = match folder_id {
                 Some(id) => id.clone(),
                 None => graph.drive_root(drive_id).await.map_err(safe_error)?.id,
@@ -281,11 +294,17 @@ async fn check(graph: &Graph, check: &Check, pages: u8, output: &mut impl std::i
                 }
             }
         }
-        Check::Inventory { .. } | Check::VerifyFile { .. } => bail!("this check requires a named lab profile"),
-        Check::Office { drive_id, item_id } => {
+        Check::Inventory { .. } | Check::VerifyFile { .. } | Check::Writes(_) => {
+            bail!("this check requires a named lab profile")
+        }
+        Check::Office { drive_id, item_id, open_in } => {
             let item = graph.organizational_office_item(drive_id, item_id).await.map_err(safe_error)?;
             let handler =
                 oneup_app::item::office_scheme(item.name()).context("choose a Word, Excel or PowerPoint file")?;
+            if let Some(destination) = open_in {
+                let address = destination.address(&item, handler)?;
+                oneup_sys::assoc::open(&address).context("Opening the Office file")?;
+            }
             writeln!(
                 output,
                 "{}",
@@ -298,23 +317,6 @@ async fn check(graph: &Graph, check: &Check, pages: u8, output: &mut impl std::i
         }
     }
     Ok(())
-}
-
-async fn require_organizational_drive(graph: &Graph, drive_id: &str) -> Result<()> {
-    let drive = graph.drive_by_id(drive_id).await.map_err(safe_error)?;
-    if !matches!(drive.kind(), DriveKind::Business | DriveKind::DocumentLibrary) || drive.id != drive_id {
-        bail!("the requested drive is not the work or school drive or SharePoint library returned by Graph");
-    }
-    Ok(())
-}
-
-async fn inventory_root(graph: &Graph, drive_id: &str) -> Result<String> {
-    require_organizational_drive(graph, drive_id).await?;
-    let root = graph.drive_root(drive_id).await.map_err(safe_error)?;
-    if root.id.is_empty() || root.folder.is_none() || root.is_deleted() || !root.is_root() {
-        bail!("Graph did not return the requested drive's root folder");
-    }
-    Ok(root.id)
 }
 
 fn delta_error(error: oneup_graph::Error) -> anyhow::Error {
@@ -343,19 +345,6 @@ async fn write_pages<T>(
         }
     }
     Ok(found)
-}
-
-fn safe_error(e: oneup_graph::Error) -> anyhow::Error {
-    use oneup_graph::Error;
-    match e {
-        Error::ClaimsChallenge | Error::ResponseTooLarge => e.into(),
-        Error::Status { status, .. } => anyhow::anyhow!("Microsoft returned HTTP {status}"),
-        Error::Invalid(message) => anyhow::anyhow!("{message}"),
-        Error::Auth(_) | Error::NotSignedIn => anyhow::anyhow!("Microsoft 365 sign-in was not completed"),
-        Error::Json(_) => anyhow::anyhow!("Microsoft returned an unexpected response"),
-        Error::Io(_) | Error::Sys(_) => anyhow::anyhow!("Local sign-in or profile storage failed"),
-        _ => anyhow::anyhow!("the request to Microsoft did not complete"),
-    }
 }
 
 #[cfg(test)]
