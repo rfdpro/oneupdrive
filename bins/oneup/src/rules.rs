@@ -591,8 +591,13 @@ pub async fn explain(data_dir: &Path, store: Store, path: &str) -> Result<()> {
         Ok(v)
     })?;
     let now = oneup_app::control::now_ms();
-    for r in failed {
-        println!("  {}", oneup_app::backoff::describe(&r, now));
+    for r in &failed {
+        println!("  {}", oneup_app::backoff::describe(r, now));
+    }
+    if failed.iter().any(oneup_store::Retry::is_busy)
+        && let Some(entry) = store.read(|o| o.activity_last_transfer(&format!("/{rel}")))?
+    {
+        println!("  last recorded transfer: {}", crate::activity::line(&entry, crate::activity::local_offset()));
     }
     // What can't sync until the user acts, and their answer if one waits
     // (`oneup_app::resolve`).

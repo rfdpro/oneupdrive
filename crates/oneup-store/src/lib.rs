@@ -129,7 +129,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// ([`Ops::wipe_pending`]).
 pub const WIPE_PREFIX: &str = "vault.wipe";
 
-const SCHEMA_VERSION: i64 = 30;
+const SCHEMA_VERSION: i64 = 31;
 
 /// v1 -> v2: orphans remember whether they arrived during catch-up. Existing
 /// orphans default to "yes", the conservative choice (their folders get
@@ -814,6 +814,14 @@ impl Store {
     pub fn read<T>(&self, f: impl FnOnce(&Ops<'_>) -> Result<T>) -> Result<T> {
         f(&Ops { c: &self.conn, keys: self.keys })
     }
+
+    /// Reads once without SQLite's usual wait for a lock.
+    pub fn try_read_now<T>(&mut self, f: impl FnOnce(&Ops<'_>) -> Result<T>) -> Result<T> {
+        self.conn.busy_timeout(std::time::Duration::ZERO)?;
+        let result = self.read(f);
+        let restored = self.conn.busy_timeout(BUSY_WAIT);
+        result.and_then(|out| Ok(restored.map(|()| out)?))
+    }
 }
 
 /// Commits a write transaction: every write path ends here, so changes to
@@ -838,7 +846,7 @@ fn user_version(c: &Connection) -> Result<i64> {
 /// read outside the lock can be stale, and replaying a step fails ("table
 /// already exists").
 fn migrate(conn: &mut Connection) -> Result<()> {
-    let steps: [(i64, String); 30] = [
+    let steps: [(i64, String); SCHEMA_VERSION as usize] = [
         (1, SCHEMA_V1.into()),
         (2, MIGRATE_V2.into()),
         (3, MIGRATE_V3.into()),
@@ -872,6 +880,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             "CREATE INDEX IF NOT EXISTS remote_item_ascii_name ON remote_item(parent_id, name COLLATE NOCASE);".into(),
         ),
         (30, retry::MIGRATE_V30.into()),
+        (31, retry::MIGRATE_V31.into()),
     ];
     for (to, sql) in steps {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -891,6 +900,11 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             }
             if to == 30 {
                 add_column(&tx, retry::V30_COLUMN)?;
+            }
+            if to == 31 {
+                for column in retry::V31_COLUMNS {
+                    add_column(&tx, column)?;
+                }
             }
             tx.execute_batch(&format!("{sql} PRAGMA user_version = {to};"))?;
         }

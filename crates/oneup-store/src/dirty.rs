@@ -303,8 +303,15 @@ impl Ops<'_> {
         Ok(())
     }
 
-    /// Marks the Synced items `synced` and their folders for planning (new
-    /// evidence about them that no tree write recorded).
+    /// Re-marks a folder when a retry hint changes no tree row.
+    pub(crate) fn dirty_mark_local_folder(&self, folder: LocalId) -> Result<()> {
+        let key = self.keys.blob(folder.0);
+        let params = rusqlite::params![LOCAL, key.as_slice()];
+        self.c.prepare_cached("DELETE FROM dirty WHERE side = ?1 AND id = ?2")?.execute(params)?;
+        self.c.prepare_cached("INSERT INTO dirty(side, id) VALUES (?1, ?2)")?.execute(params)?;
+        Ok(())
+    }
+
     /// Marks Synced folder `sid` and every Synced folder under it, with new
     /// numbers so a round under way doesn't clear them. For a folder that
     /// changed its local ID: what's under it was waiting for that, and what

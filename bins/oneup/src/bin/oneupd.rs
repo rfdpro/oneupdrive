@@ -868,6 +868,8 @@ async fn agent(
                     store,
                     scope,
                     &|| control.controls(),
+                    &|| control.first_requests(),
+                    &|seen, settled| control.acknowledge_first(seen, settled),
                     recent,
                     &mut executed,
                     MAX_ROUNDS,
@@ -948,7 +950,6 @@ async fn agent(
             control.set_cloud_full(engine.cloud_full().map(|f| problem::cloud_full(f.since_ms, f.remaining, room_ms)));
             match out.end {
                 End::Settled => {
-                    control.clear_first();
                     // Pinned files download under the network as it is
                     // before each one: Windows' events are followed meanwhile.
                     let placed = watching_auto_pause(
@@ -1050,7 +1051,7 @@ async fn agent(
             wait(store, &engine, &journal, &remote, stop, &control.wake, next, &pacer, &mut net_events).await?;
         store = s;
         woke = if w == Woke::Timer && continuing { Woke::Continue } else { w };
-        let served = opened.as_ref().map_or(0, |h| h.served.load(Relaxed));
+        let served = opened.as_ref().map_or(0, |h| h.accessed.load(Relaxed));
         if w == Woke::Local || served != used.1 {
             used = (Instant::now(), served);
         }

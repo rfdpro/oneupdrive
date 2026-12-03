@@ -351,6 +351,7 @@ fn apply(
     let mut order: Vec<usize> = last.into_values().collect();
     order.sort_unstable();
     let freed = freed_names(o, records)?;
+    let busy_retries = o.retry_busy_any()?;
     // Items each folder's listing may serve: the ones read below (all but
     // deletes and the scanned folder itself), counted before any is read.
     let mut to_read: HashMap<u128, usize> = HashMap::new();
@@ -399,6 +400,9 @@ fn apply(
 
         if r.has(reason::FILE_DELETE) {
             if let Some(old) = &known {
+                if busy_retries {
+                    hint_released_companion(o, old, r.timestamp, true)?;
+                }
                 ch.dirty.extend(old.parent_id);
                 o.local_remove_subtree(id)?;
                 ch.deleted += 1;
@@ -457,6 +461,14 @@ fn apply(
             Stat::Gone => continue,
         };
         let row = classify::to_row(&entry, parent, parent == root_id, rules);
+        if busy_retries && row.kind == LocalKind::File {
+            if r.has(reason::CLOSE) {
+                o.retry_busy_hint(oneup_store::retry::BusyTarget::File(oneup_sync::LocalId(id)), unix_ms(r.timestamp))?;
+            }
+            if row.size == 0 && known.as_ref().is_some_and(|old| old.size > 0) {
+                hint_released_companion(o, &row, r.timestamp, false)?;
+            }
+        }
         if check_plaintext_writes && row.kind == LocalKind::File && written.contains(&id) {
             o.invalidate_same_stamp(id, row.size, row.mtime)?;
         }
@@ -493,6 +505,41 @@ fn apply(
             o.local_enqueue(id, 1)?;
             ch.folders_queued += 1;
             ch.dirty.insert(id);
+        }
+    }
+    Ok(())
+}
+
+fn unix_ms(filetime: i64) -> i64 {
+    filetime / 10_000 - 11_644_473_600_000
+}
+
+/// Retry from a drained SQLite working file or a removed Access lock file.
+/// The executor checks whether the database can actually be transferred.
+fn hint_released_companion(o: &Ops<'_>, row: &oneup_store::LocalRow, timestamp: i64, removed: bool) -> Result<()> {
+    use oneup_rules::database::Companion;
+    use oneup_store::retry::BusyTarget;
+    use oneup_sync::LocalId;
+    if row.kind != LocalKind::File {
+        return Ok(());
+    }
+    let Some(parent) = row.parent_id else { return Ok(()) };
+    let hint = |name: &str| -> Result<()> {
+        o.retry_busy_hint(BusyTarget::Place(LocalId(parent), name), unix_ms(timestamp))?;
+        Ok(())
+    };
+    if let Some((Companion::Wal | Companion::Journal, base)) = Companion::of_name(&row.name) {
+        hint(base)?;
+    } else if removed && let Some((stem, ext)) = row.name.rsplit_once('.') {
+        let extensions: &[_] = if ext.eq_ignore_ascii_case("ldb") {
+            &["mdb", "mde"]
+        } else if ext.eq_ignore_ascii_case("laccdb") {
+            &["accdb", "accde"]
+        } else {
+            &[]
+        };
+        for extension in extensions {
+            hint(&format!("{stem}.{extension}"))?;
         }
     }
     Ok(())
@@ -1894,6 +1941,72 @@ mod tests {
         })
         .unwrap();
         s
+    }
+
+    #[test]
+    fn a_close_or_released_companion_only_brings_forward_its_blocked_file() {
+        use oneup_store::retry::{BUSY_FILE, BusyTarget, DATABASE_WAIT, Item};
+        let mut s = tree();
+        let files = [
+            (5, "ledger.sqlite", 20, DATABASE_WAIT),
+            (6, "contacts.accdb", 20, DATABASE_WAIT),
+            (9, "other.db", 20, DATABASE_WAIT),
+            (10, "file.txt", 20, BUSY_FILE),
+        ];
+        s.write(|o| {
+            for (id, name, size, reason) in files {
+                o.local_update(&LocalRow { size, ..row(id, ROOT_ID, name, LocalKind::File) })?;
+                for at in [0, 60_000, 180_000, 420_000] {
+                    o.retry_busy(Item::Local(LocalId(id)), "version", reason, Some(BusyTarget::File(LocalId(id))), at)?;
+                }
+            }
+            o.local_update(&LocalRow { size: 100, ..row(7, ROOT_ID, "ledger.sqlite-wal", LocalKind::File) })?;
+            o.local_update(&LocalRow { size: 100, ..row(8, ROOT_ID, "contacts.LACCDB", LocalKind::File) })?;
+            o.local_update(&LocalRow { size: 100, ..row(11, ROOT_ID, "incoming.db-wal", LocalKind::File) })?;
+            o.retry_busy(
+                Item::Remote(&RemoteId("incoming".into())),
+                "new download",
+                DATABASE_WAIT,
+                Some(BusyTarget::Place(LocalId(ROOT_ID), "Incoming.db")),
+                420_000,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let record =
+            |id, reason| UsnRecord { timestamp: (11_644_473_600_000 + 510_000) * 10_000, ..rec(id, ROOT_ID, reason) };
+        let dirty_before = s.read(|o| o.dirty_last()).unwrap();
+        apply(&mut s, &[record(10, reason::CLOSE)], &[entry(10, "file.txt", 0, 20)]);
+        assert!(
+            s.read(|o| o.dirty_last()).unwrap() > dirty_before,
+            "a close wakes sync even without a metadata change"
+        );
+        apply(
+            &mut s,
+            &[record(7, reason::DATA_TRUNCATION), record(8, reason::FILE_DELETE)],
+            &[entry(7, "ledger.sqlite-wal", 0, 0)],
+        );
+        // A new download has no file ID until it is placed.
+        s.write(|o| {
+            let remote = RemoteId("incoming".into());
+            o.retry_busy(
+                Item::Remote(&remote),
+                "new download",
+                DATABASE_WAIT,
+                Some(BusyTarget::Place(LocalId(ROOT_ID), "Incoming.db")),
+                480_000,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        apply(&mut s, &[record(11, reason::FILE_DELETE)], &[]);
+        let incoming = s.read(|o| o.retry_get(Item::Remote(&RemoteId("incoming".into())))).unwrap().unwrap();
+        assert_eq!(incoming.until_ms, 540_000, "the unused destination's blocker was released");
+        for (id, _, _, _) in files {
+            let retry = s.read(|o| o.retry_get(Item::Local(LocalId(id)))).unwrap().unwrap();
+            assert_eq!(retry.until_ms == 510_000, id != 9);
+            assert_eq!(retry.failures, 4);
+        }
     }
 
     /// Applies `records` with a fake file system holding `live` entries.

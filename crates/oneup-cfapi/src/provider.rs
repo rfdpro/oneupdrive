@@ -29,7 +29,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use windows::Win32::Foundation::{HANDLE, NTSTATUS};
+use windows::Win32::Foundation::{
+    HANDLE, NTSTATUS, STATUS_CLOUD_FILE_IN_USE, STATUS_CLOUD_FILE_NOT_IN_SYNC, STATUS_CLOUD_FILE_UNSUCCESSFUL,
+};
 use windows::Win32::Storage::CloudFilters::*;
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO};
 use windows::Win32::System::CorrelationVector::CORRELATION_VECTOR;
@@ -41,9 +43,11 @@ const PROVIDER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const PROVIDER_ID: GUID = GUID::from_u128(0x1b8e_4c55_0d7a_4f0e_9a31_6c2d_8e74_b5a9);
 
 /// `STATUS_CLOUD_FILE_NOT_IN_SYNC`: what a refused fetch reports.
-pub const NOT_IN_SYNC: i32 = 0xC000_CF03_u32 as i32;
+pub const NOT_IN_SYNC: i32 = STATUS_CLOUD_FILE_NOT_IN_SYNC.0;
 /// `STATUS_CLOUD_FILE_UNSUCCESSFUL`.
-pub const UNSUCCESSFUL: i32 = 0xC000_CF06_u32 as i32;
+pub const UNSUCCESSFUL: i32 = STATUS_CLOUD_FILE_UNSUCCESSFUL.0;
+/// `STATUS_CLOUD_FILE_IN_USE`: may succeed on a later open.
+pub const IN_USE: i32 = STATUS_CLOUD_FILE_IN_USE.0;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

@@ -55,6 +55,10 @@ Cloud updates preserve **Always keep on this device**. Windows refuses dehydrati
 
 Whole-file hydration (the `FULL` policy) keeps every hydrated file complete and verified. Streaming ranges straight from Graph would start sooner on huge files, but would put unverified bytes into the file.
 
+Hydration requests queue asynchronously for the verification connection. SQLite lookups and vault hash writes run on blocking workers, with vault hashes using the writer connection. Verification makes a short, bounded retry when SQLite is busy and reports that the file is temporarily in use if it still cannot verify it. A database error supplies no stale-placeholder evidence. An observed version mismatch can wake sync.
+
+Activity and usage share a bounded queue on the writer connection. The worker writes batches in no-wait transactions and retries a busy batch off the file-open path. When the queue fills, additional observations are dropped. Vault hashes and sync state stay outside this queue. Vault idle locking counts verified content at transfer, before Windows can release the reader or a hash write can wait.
+
 * **Who's asking** comes with every callback (`REQUIRE_PROCESS_INFO`), and is logged in the activity log ("opened by explorer.exe") and counted per program ([usage.md](usage.md)).
 * **Cancellation:** `CANCEL_FETCH_DATA` aborts the task and removes its staging file; the request fails.
 * **Not paused:** a pause stops sync operations, not hydration. A program opening a file is the user asking for it.

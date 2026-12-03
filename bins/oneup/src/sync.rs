@@ -96,9 +96,6 @@ pub struct Controls {
     pub answers: Answers,
     pub pause_local: bool,
     pub pause_remote: bool,
-    /// Paths (relative to the synced folder) to transfer before anything
-    /// else (`oneup sync-now PATH`).
-    pub first: Vec<String>,
     /// The pause as it changes while a round runs (the agent's; `None`:
     /// nothing pauses mid-round).
     pub live: Option<Arc<crate::control::LivePause>>,
@@ -235,6 +232,8 @@ pub async fn run(mut store: Store, graph: Arc<Graph>, rules: ExcludeSet, opts: &
             store,
             Scope::All,
             &|| controls.clone(),
+            &Vec::new,
+            &|_, _| {},
             Recent::default(),
             &mut Recent::default(),
             opts.max_rounds,
@@ -2004,6 +2003,8 @@ impl Engine {
         mut store: Store,
         first: Scope,
         controls_now: &(dyn Fn() -> Controls + Send + Sync),
+        first_now: &(dyn Fn() -> Vec<crate::control::FirstRequest> + Send + Sync),
+        acknowledge_first: &(dyn Fn(&[crate::control::FirstRequest], bool) + Send + Sync),
         recent: Recent,
         executed: &mut Recent,
         max_rounds: usize,
@@ -2314,8 +2315,9 @@ impl Engine {
             }
             // What the user wants first goes first ([priority]; transfers only).
             let (mut first, last) = crate::config::kept(&self.data_dir, crate::config::load_priority(&self.data_dir))?;
-            for p in &controls.first {
-                first.extend(oneup_rules::literal_path_rules(p));
+            let first_requests = first_now();
+            for request in &first_requests {
+                first.extend(oneup_rules::literal_path_rules(&request.path));
             }
             let order = crate::priority::Priority::new(&first, &last);
             let on_demand = self.exec.local().on_demand();
@@ -2337,6 +2339,24 @@ impl Engine {
                     .collect())
             })?;
             let planned = crate::priority::apply(&order, planned, |(a, l)| (a.op(), l.path.as_str()));
+            if self.backs_off() && first_requests.iter().any(|r| r.retry) && store.read(|o| o.retry_any())? {
+                let paths: Vec<_> = first_requests
+                    .iter()
+                    .filter(|r| r.retry)
+                    .flat_map(|r| oneup_rules::literal_path_rules(&r.path))
+                    .collect();
+                let requested = RuleSet::new(&[] as &[String], &paths).unwrap_or_default();
+                store.write(|o| {
+                    let at = now_ms();
+                    for (a, line) in &planned {
+                        if requested.excludes(&line.path, false) {
+                            crate::backoff::retry_now(o, a.op(), at)?;
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            acknowledge_first(&first_requests, false);
             // Files that keep changing wait (`crate::busy`); their folders
             // stay marked, so a later round plans them again.
             let now = std::time::Instant::now();
@@ -2626,6 +2646,7 @@ impl Engine {
                     // A first sync has settled: from now on, the history of
                     // what's synced is kept, for rewinds, to its limits.
                     crate::rewind::keep_history(&mut store, now_ms(), true)?;
+                    acknowledge_first(&first_requests, true);
                 }
                 out.end = end;
                 return Ok((store, out));

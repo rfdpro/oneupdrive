@@ -7,10 +7,12 @@
 //! leaves its operation out until its time (`crate::sync`), and other items
 //! in the folder go as usual. The wait is for the operation as planned
 //! ([`version`]): once the item changes on either side (a new local stamp, a
-//! new cloud eTag), the new plan goes at once. Success ends it.
+//! new cloud eTag), the new plan goes at once. Sharing and database waits
+//! stay with the same local file even when the plan changes. Success ends
+//! the wait.
 
 use oneup_exec::{Report, Skip};
-use oneup_store::retry::{BUSY_FILE, DATABASE_WAIT};
+use oneup_store::retry::{BUSY_FILE, BusyTarget, DATABASE_WAIT};
 use oneup_store::{Ops, Retry, RetryItem};
 use oneup_sync::Op;
 
@@ -60,10 +62,44 @@ pub fn version(op: &Op) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn busy_target(op: &Op) -> Option<BusyTarget<'_>> {
+    if let Some(local) = op.subjects().1 {
+        Some(BusyTarget::File(local))
+    } else if let Op::Download { to, name, replace: None, .. } = op {
+        Some(BusyTarget::Place(*to, name))
+    } else {
+        None
+    }
+}
+
 /// Until when `op` waits at `now_ms` (Unix ms), if it does.
 pub fn until(o: &Ops<'_>, op: &Op, now_ms: i64) -> oneup_store::Result<Option<i64>> {
     let Some(item) = item(op) else { return Ok(None) };
-    Ok(o.retry_get(item)?.filter(|r| r.holds(&version(op), now_ms)).map(|r| r.until_ms))
+    let target = busy_target(op);
+    let primary = o
+        .retry_get(item)?
+        .filter(|r| target.is_some_and(|target| r.holds_target(target, now_ms)) || r.holds(&version(op), now_ms));
+    let same_file = match target {
+        Some(BusyTarget::File(file)) if RetryItem::Local(file) != item => {
+            o.retry_get(RetryItem::Local(file))?.filter(|r| r.holds_target(BusyTarget::File(file), now_ms))
+        }
+        _ => None,
+    };
+    Ok(primary.into_iter().chain(same_file).map(|r| r.until_ms).max())
+}
+
+/// Makes the busy wait due now without forgetting the blocker. A round
+/// that yields can leave the operation for the next round.
+pub fn retry_now(o: &Ops<'_>, op: &Op, now_ms: i64) -> oneup_store::Result<()> {
+    if let Some(key) = item(op) {
+        o.retry_busy_due(key, now_ms)?;
+        if let Some(BusyTarget::File(file)) = busy_target(op)
+            && RetryItem::Local(file) != key
+        {
+            o.retry_busy_due(RetryItem::Local(file), now_ms)?;
+        }
+    }
+    Ok(())
 }
 
 /// What a round's failures came to.
@@ -93,7 +129,20 @@ pub fn record(o: &Ops<'_>, report: &Report, now_ms: i64) -> oneup_store::Result<
     }
     for op in &report.done {
         if let Some(item) = item(op) {
-            o.retry_clear(item)?;
+            // Hashing a new stamp can succeed while its database is still
+            // open. Preserve the existing wait for the transfer's check.
+            if matches!(op, Op::Hash(_)) && o.retry_get(item)?.is_some_and(|r| r.is_busy() && r.version != version(op))
+            {
+                o.retry_busy_due(item, now_ms)?;
+            } else {
+                o.retry_clear(item)?;
+            }
+            if let Some(local) = op.subjects().1.map(RetryItem::Local)
+                && local != item
+                && o.retry_get(local)?.is_some_and(|r| r.is_busy())
+            {
+                o.retry_clear(local)?;
+            }
         }
     }
     for (op, error) in &report.failed {
@@ -105,7 +154,15 @@ pub fn record(o: &Ops<'_>, report: &Report, now_ms: i64) -> oneup_store::Result<
     }
     for (op, reason) in busy {
         if let Some(item) = item(op) {
-            let r = o.retry_failed(item, &version(op), reason, false, now_ms)?;
+            let local = op.subjects().1;
+            let key = local.map_or(item, RetryItem::Local);
+            let at = report.busy_at.get(op).copied().unwrap_or(now_ms);
+            let r = o.retry_busy(key, &version(op), reason, busy_target(op), at)?;
+            if local.is_some()
+                && let Some((oneup_sync::Dir::Local(folder), name)) = op.target()
+            {
+                o.retry_busy_destination(key, folder, name)?;
+            }
             out.busy += 1;
             out.first_ms = Some(out.first_ms.map_or(r.until_ms, |f| f.min(r.until_ms)));
         }
@@ -122,8 +179,14 @@ pub fn describe(r: &Retry, now_ms: i64) -> String {
         m if m < 60 => format!("in {m} min"),
         m => format!("in {} h {} min", m / 60, m % 60),
     };
-    if matches!(r.error.as_str(), BUSY_FILE | DATABASE_WAIT) {
-        format!("{}; tried again {when}", r.error)
+    if r.is_busy() {
+        let elapsed = r.since_ms.map_or(0, |since| now_ms.saturating_sub(since) / 60_000);
+        let age = match elapsed {
+            1..60 => format!(" for {elapsed} min"),
+            60.. => format!(" for {} h {} min", elapsed / 60, elapsed % 60),
+            _ => String::new(),
+        };
+        format!("{}{age}; tried again {when}", r.error)
     } else {
         format!("failed {times}; tried again {when} ({})", r.error)
     }
@@ -172,23 +235,91 @@ mod tests {
     }
 
     #[test]
-    fn busy_files_and_databases_back_off_until_they_change_or_are_due() {
+    fn busy_files_and_databases_keep_their_wait_across_edits() {
         let op = upload((7, 9), "e1");
         let other = upload((7, 10), "e1");
         for (skip, reason) in [(Skip::Busy, BUSY_FILE), (Skip::Database, DATABASE_WAIT)] {
             let mut store = Store::open_in_memory().unwrap();
             let report = Report { skipped: vec![(op.clone(), skip)], ..Report::default() };
             let mut now = 0;
-            for wait in [60_000, 120_000, 240_000, 300_000, 300_000] {
-                let r = store.write(|o| record(o, &report, now)).unwrap();
-                assert_eq!(r, Recorded { waiting: 0, busy: 1, first_ms: Some(now + wait) });
-                assert_eq!(store.read(|o| o.retry_get(item(&op).unwrap())).unwrap().unwrap().error, reason);
-                assert_eq!(store.read(|o| until(o, &op, now)).unwrap(), r.first_ms);
-                assert_eq!(store.read(|o| until(o, &other, now)).unwrap(), None);
-                now += wait;
+            let alternate = Report { skipped: vec![(other.clone(), skip)], ..Report::default() };
+            for (i, (min, max)) in
+                [(1, 1), (2, 2), (4, 4), (15, 20), (30, 35), (55, 60), (55, 60)].into_iter().enumerate()
+            {
+                let r = store.write(|o| record(o, if i % 2 == 0 { &report } else { &alternate }, now)).unwrap();
+                assert_eq!((r.waiting, r.busy), (0, 1));
+                let due = r.first_ms.unwrap();
+                assert!((min * 60_000..=max * 60_000).contains(&(due - now)));
+                let saved = store.read(|o| o.retry_get(item(&op).unwrap())).unwrap().unwrap();
+                assert_eq!(saved.error, reason);
+                assert_eq!(saved.since_ms, Some(0));
+                assert_eq!(store.read(|o| until(o, &op, now)).unwrap(), Some(due));
+                assert_eq!(store.read(|o| until(o, &other, now)).unwrap(), Some(due));
+                store.write(|o| retry_now(o, &op, now)).unwrap();
+                assert_eq!(store.read(|o| until(o, &op, now)).unwrap(), None, "a targeted retry goes now");
+                now = due;
                 assert_eq!(store.read(|o| until(o, &op, now)).unwrap(), None);
             }
         }
+    }
+
+    #[test]
+    fn hashing_the_changed_file_keeps_its_database_wait_history() {
+        let mut store = Store::open_in_memory().unwrap();
+        let upload = upload((7, 9), "e1");
+        let waiting = Report { skipped: vec![(upload.clone(), Skip::Database)], ..Report::default() };
+        store.write(|o| record(o, &waiting, 0)).unwrap();
+        let hashed = Op::Hash(LocalPre { id: LocalId(4), stamp: Some((7, 10)) });
+        store.write(|o| record(o, &Report { done: vec![hashed], ..Report::default() }, 1_000)).unwrap();
+        assert_eq!(store.read(|o| until(o, &upload, 1_000)).unwrap(), None);
+        let next = store.write(|o| record(o, &waiting, 1_000)).unwrap();
+        assert_eq!(next.first_ms, Some(121_000));
+    }
+
+    #[test]
+    fn a_busy_download_and_a_later_local_move_share_the_local_wait() {
+        let mut store = Store::open_in_memory().unwrap();
+        let local = LocalPre { id: LocalId(4), stamp: Some((7, 9)) };
+        let download = Op::Download {
+            remote: RemotePre { id: RemoteId("cloud".into()), etag: "e1".into() },
+            to: LocalId(1),
+            parent: 1,
+            name: "file.db".into(),
+            replace: Some(local.clone()),
+            link: Link::Existing(2),
+        };
+        let later_move = Op::RenameLocal { local, dir: LocalId(1), name: "conflict.db".into() };
+        let report = Report {
+            skipped: vec![(download.clone(), Skip::Database)],
+            busy_at: std::collections::HashMap::from([(download.clone(), 10_000)]),
+            ..Report::default()
+        };
+        // Other work prolonged the round. The refusal still happened at 10s.
+        store.write(|o| record(o, &report, 120_000)).unwrap();
+        for op in [&download, &later_move] {
+            assert_eq!(store.read(|o| until(o, op, 11_000)).unwrap(), Some(70_000));
+        }
+        let report = Report { skipped: vec![(later_move, Skip::Database)], ..Report::default() };
+        let retry = store.write(|o| record(o, &report, 120_000)).unwrap();
+        assert_eq!(retry.first_ms, Some(240_000));
+    }
+
+    #[test]
+    fn releasing_a_database_moves_destination_advances_its_retry() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mv = Op::MoveLocal {
+            sid: 1,
+            local: LocalPre { id: LocalId(4), stamp: Some((7, 9)) },
+            to: LocalId(2),
+            parent: 3,
+            name: "app.sqlite".into(),
+        };
+        let report = Report { skipped: vec![(mv.clone(), Skip::Database)], ..Report::default() };
+        for at in [0, 60_000, 180_000, 420_000] {
+            store.write(|o| record(o, &report, at)).unwrap();
+        }
+        store.write(|o| o.retry_busy_hint(BusyTarget::Place(LocalId(2), "APP.sqlite"), 900_000)).unwrap();
+        assert_eq!(store.read(|o| until(o, &mv, 900_000)).unwrap(), None);
     }
 
     #[test]
@@ -216,6 +347,8 @@ mod tests {
             until_ms,
             error: "HTTP 500".into(),
             connection: false,
+            since_ms: None,
+            busy_target: None,
         };
         assert_eq!(describe(&r(1, 60_000), 0), "failed once; tried again in 1 min (HTTP 500)");
         assert_eq!(describe(&r(3, 4_000_000), 0), "failed 3 times in a row; tried again in 1 h 7 min (HTTP 500)");
@@ -247,6 +380,6 @@ mod tests {
             (Some(60_000), Some(60_000))
         );
         assert_eq!(store.write(|o| o.retry_connection_clear()).unwrap(), 1);
-        assert_eq!(store.read(|o| Ok((until(o, &upload, 1)?, until(o, &download, 1)?))).unwrap(), (None, Some(60_000)));
+        assert_eq!(store.read(|o| Ok((until(o, &upload, 1)?, until(o, &download, 1)?))).unwrap(), (None, Some(60_000)),);
     }
 }
