@@ -61,7 +61,7 @@ function Invoke-Runner([string]$Case, [string]$Exe, [string[]]$Arguments = @()) 
     foreach ($field in 'schema_version', 'build_commit', 'account_kind', 'environment', 'results', 'summary') {
         Assert ($null -ne $report.PSObject.Properties[$field]) "The '$Case' report is missing '$field'."
     }
-    Assert ($report.schema_version -eq 2) "The '$Case' report has the wrong schema version."
+    Assert ($report.schema_version -eq 3) "The '$Case' report has the wrong schema version."
     Assert ($report.results -is [array]) "The '$Case' results must be an array."
 
     $rows = @{}
@@ -187,6 +187,8 @@ internal static class FakeOneUp
         switch (command)
         {
             case "drive":
+                if (scenario == "guest-library-only")
+                    return Reject("no work or school OneDrive was listed");
                 Console.WriteLine(@"{""items"":[{""id"":""fixture-business-drive-id"",""name"":""Fixture Business Name"",""type"":""business""}],""more"":false,""token"":""fixture-private-token""}");
                 if (scenario == "drive-failure")
                     return Reject("Microsoft returned HTTP 500");
@@ -380,6 +382,12 @@ internal static class FakeOneUp
     Assert-Status $unsupported 'business_verify_file' 'pass'
     Assert-PassingTarget $unsupported 'sharepoint'
 
+    Clear-Content -LiteralPath $tracePath
+    $guest = Invoke-Runner 'guest-library-only' $fakeCli ($liveArgs + @('-AccountKind', 'Guest', '-CheckTimeoutSeconds', '10'))
+    Assert-Status $guest 'drive_discovery' 'blocked'
+    Assert-Status $guest 'business_folder' 'blocked'
+    Assert-PassingTarget $guest 'sharepoint'
+
     $writeArgs = $liveArgs + @('-CheckTimeoutSeconds', '10', '-WriteChecks', '-LabFolderName', 'Fixture empty lab')
     foreach ($case in 'write-failure', 'write-nonempty') {
         Clear-Content -LiteralPath $tracePath
@@ -405,11 +413,11 @@ internal static class FakeOneUp
     # Exercise the manual input conversion independently of terminal prompts.
     . (Join-Path $PSScriptRoot 'microsoft365-community-product.ps1')
     $answers = [Collections.Generic.Queue[string]]::new()
-    foreach ($id in $manualCases.Keys) {
+    foreach ($id in (Get-ManualCases).Keys) {
         $caseAnswers = switch ($id) {
-            'sharepoint_permission_loss' { @('f') }
-            'rds_20_sessions' { @('p', '20', '120', '800', '512', '40', '2') }
-            'rds_50_sessions' { @('p', '43', '', '', '', '200', '') }
+            'sharepoint_permission_loss' { @('f', '2') }
+            'rds_20_sessions' { @('p', '20', '120', '800', '512', '40', '2', '10', '100', '105') }
+            'rds_50_sessions' { @('p', '43', '', '', '', '200', '', '', '', '') }
             default { @('') }
         }
         foreach ($answer in $caseAnswers) { $answers.Enqueue($answer) }
@@ -421,12 +429,35 @@ internal static class FakeOneUp
     }
     Read-ManualMatrix
     Assert-Status $manual 'sharepoint_permission_loss' 'fail'
+    Assert ($manual['sharepoint_permission_loss'].reason -eq 'permissions_or_policy') 'Missing failure symptom.'
     Assert-Status $manual 'rds_20_sessions' 'pass'
     Assert ($manual['rds_20_sessions'].metrics.hydration_p95_ms -eq 800) 'Missing sanitized RDS metric.'
+    Assert ($manual['rds_20_sessions'].metrics.hydration_samples -eq 105) 'Missing RDS sample count.'
     Assert ($manual['rds_20_sessions'].evidence -eq 'tester_observed') 'Manual evidence was marked as automated.'
     Assert-Status $manual 'rds_50_sessions' 'fail'
     Assert (!$manual['rds_50_sessions'].metrics.ContainsKey('host_cpu_percent')) 'An invalid metric was reported.'
     Assert ($answers.Count -eq 0) 'Manual fixture has unexpected prompts.'
+
+    foreach ($id in (Get-ManualCases Accounts).Keys) {
+        if ($id -eq 'settings_work_onboarding') { $answers.Enqueue('p') } else { $answers.Enqueue('') }
+    }
+    $selectedReport = Join-Path $fixtureDir 'selected-manual-group.json'
+    $tested = 'ABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCD'
+    & {
+        Set-StrictMode -Off
+        & $runner -CliPath $fakeCli -ReportPath $selectedReport -AccountKind School -ManualGroup Accounts `
+            -ManualTarget SharePoint -ManualBuild SignedInstaller -ManualBuildCommit $tested -ManualProfile Container
+    }
+    $selected = Get-Content -LiteralPath $selectedReport -Raw | ConvertFrom-Json
+    Assert ($selected.manual.group -eq 'accounts' -and $selected.manual.target -eq 'sharepoint') 'Missing manual scenario context.'
+    Assert ($selected.manual.build_kind -eq 'signed_installer' -and $selected.manual.tested_commit -ceq $tested.ToLowerInvariant()) 'Wrong tested build identity.'
+    Assert ($selected.manual.profile -eq 'container' -and $selected.account_kind -eq 'School') 'Wrong test environment context.'
+    $selectedRows = @{}
+    foreach ($row in $selected.results) { $selectedRows[$row.id] = $row }
+    Assert-Status $selectedRows 'settings_work_onboarding' 'pass'
+    Assert-Status $selectedRows 'rds_20_sessions' 'skipped'
+    Assert ($selectedRows['rds_20_sessions'].reason -eq 'manual_group_not_selected') 'Unselected group was prompted.'
+    Assert ($answers.Count -eq 0) 'Selected group has unexpected prompts.'
 
     if ($CliPath) {
         $nativeCli = (Resolve-Path -LiteralPath $CliPath).ProviderPath

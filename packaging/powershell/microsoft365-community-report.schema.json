@@ -5,10 +5,22 @@
   "additionalProperties": false,
   "required": ["schema_version", "run_id", "build_commit", "account_kind", "environment", "summary", "results"],
   "properties": {
-    "schema_version": { "const": 2 },
+    "schema_version": { "const": 3 },
     "run_id": { "type": "string", "pattern": "^[a-f0-9]{32}$" },
     "build_commit": { "type": ["string", "null"], "pattern": "^[a-f0-9]{40}$" },
     "account_kind": { "enum": ["Unspecified", "Work", "School", "Guest"] },
+    "manual": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["group", "target", "build_kind", "tested_commit", "profile"],
+      "properties": {
+        "group": { "enum": ["all", "accounts", "policy", "recovery", "explorer", "rds", "installer"] },
+        "target": { "enum": ["unspecified", "business", "sharepoint", "both"] },
+        "build_kind": { "enum": ["unspecified", "bundle", "signed_installer", "source"] },
+        "tested_commit": { "type": ["string", "null"], "pattern": "^[a-f0-9]{40}$" },
+        "profile": { "enum": ["unspecified", "persistent", "container", "nonpersistent"] }
+      }
+    },
     "environment": {
       "type": "object",
       "additionalProperties": false,
@@ -34,7 +46,7 @@
     },
     "results": {
       "type": "array",
-      "maxItems": 100,
+      "maxItems": 128,
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -61,7 +73,10 @@
               "hydration_p95_ms": { "$ref": "#/$defs/count" },
               "agent_private_mib": { "$ref": "#/$defs/count" },
               "host_cpu_percent": { "$ref": "#/$defs/count", "maximum": 100 },
-              "graph_throttle_count": { "$ref": "#/$defs/count" }
+              "graph_throttle_count": { "$ref": "#/$defs/count" },
+              "measurement_minutes": { "$ref": "#/$defs/count" },
+              "explorer_samples": { "$ref": "#/$defs/count" },
+              "hydration_samples": { "$ref": "#/$defs/count" }
             }
           }
         }

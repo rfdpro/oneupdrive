@@ -58,21 +58,23 @@ The write contract covers create, replace, rename, conflict, and conditional del
 
 ## Record manual results
 
-Use a disposable Windows profile or machine and the same candidate build for every case you report. The community ZIP contains the CLI, agent, and `SETUP.md` with setup commands. Run those commands from the extracted folder and use `.\oneup.exe` in place of `oneup`. Use a separately signed build of the same source commit for installer and Server 2025 tests.
+Use disposable test data and run the reporter on the Windows machine you tested. Pick the groups that match your access and equipment. If you coordinate the round, include a Work tester, a School tester, and a guest in a different resource tenant. Cover Windows 10 and Windows 11 across desktop testers. On Server 2025, start with two Windows users before testing 20 and 50 sessions. Use separate reports when outcomes differ across targets or builds.
 
-| Case | What to try |
+The ZIP contains setup commands in `SETUP.md`. Run them from the extracted folder with `.\oneup.exe` in place of `oneup`. Use a build with the Settings executable for the Settings case. Use a separately signed build for installer and signed RDS cases. Record the commit of the package you tested.
+
+| Group | What to try |
 | --- | --- |
-| Reauthentication | Start the normal pair with Files On-Demand, sign out, and inspect the local files. Sign in again with the original identity and confirm that the normal agent resumes the same selection. Repeat with a claims challenge if your lab has one. |
-| SharePoint permissions | Use a fixture owner and a different syncing account. Seed a hydrated file, an online-only file, a pending local edit, and an allowed sibling. Revoke and regrant access at each level. Check the same item returns after regrant, try a sibling upload and download, and verify the retained local bytes. Repeat the regrant with an edit while access was denied. |
-| Move and delete | Move an ancestor outside the selected folder while a write or hydration is pending. Restore its original location and repeat. Truly delete a separate fixture to verify that the local file stays under the current hold policy. Try a shared-folder shortcut and verify that its removal cannot delete the target. |
-| Files On-Demand and Office | Open an online-only file in Explorer and check the bytes. Repeat after stopping and restarting the provider. Test AutoSave and co-authoring in the desktop Office app with two licensed test identities. |
-| Signed Server 2025 | Start with two unelevated Windows users, persistent NTFS profiles, separate data folders, and separate local roots. Check pipe and folder access, both Explorer roots, and hydrated bytes. Try a duplicate agent, disconnect and reconnect, log off and on again, stop one provider during hydration, and reboot. Check the other user's pair throughout. |
-| RDS at 20 and 50 sessions | Repeat with staggered and simultaneous startup, idle sessions, unrelated disk activity, and parallel opens. Record peak concurrent sessions, Explorer listing and hydration p95 in milliseconds, combined agent private memory, host CPU, and Graph throttles when measured. |
+| `Accounts` | Set up Work or School in Settings. Try a different dedicated account in the browser and verify the original pair stays bound. Run two separate pairs in one Windows profile, then sign out of one and check the other still syncs. For guest access, use the resource tenant and its guest object ID to pair a shared library. Run the SharePoint checks if the guest has no Business drive. Renew the original sign-in and verify sync resumes. Include a claims challenge if your lab has one. |
+| `Policy` | Use a fixture owner and a different syncing account. Seed a hydrated file, an online-only file, a pending local edit, and a sibling folder with access. Revoke and regrant permission at the file, folder, and selected root. Check local bytes, refused hydration, and a sibling upload and download. Repeat regrant with an edit made during the denial. Move an ancestor during a write or hydration. Delete a different fixture and check that the local copy stays under the current hold policy. Try shortcut removal, a read-only library, a required column, required checkout, and retention where available. For each refused write, check that the local edit stays available. |
+| `Recovery` | Pair an entire disposable drive or library. Edit in both directions, restart, and check that the same pair catches up. Disconnect the test machine during an upload and try an online-only open. Reconnect and verify pending work. Restart the agent during a large transfer. Check the number of copies and compare downloaded and original files with `Get-FileHash`. Make different offline edits on two test clients and verify both remain recoverable. Try a nested move, accents and spaces in names, a case-only rename, and a fixture folder with at least 250 files. |
+| `Explorer` | Open an online-only file and verify its bytes. Repeat after restarting the agent. Choose **Always keep on this device** and verify offline access. Reconnect, choose **Free up space**, then reopen the file and compare its bytes. Try selecting a disposable root managed by another cloud provider and verify setup refuses it. Test a local Office save, then test cloud AutoSave and co-authoring with two licensed test identities. |
+| `Rds` | Use two unelevated Windows users with separate data folders and local roots. Check folder and pipe access, Explorer roots, and hydrated bytes. Test disconnect, logoff, provider restart, and reboot while checking the other user's pair. If the host permits two sessions for one user, check duplicate agent refusal and takeover when the first agent exits. Repeat with staggered and simultaneous startup at 20 and 50 sessions. Record concurrent sessions, measurement time, Explorer and hydration p95 with sample counts, combined agent private memory, host CPU, and Graph throttles when measured. |
+| `Installer` | Check a clean signed install and an upgrade of a disposable signed install with an existing pair. Verify sign-in, Windows startup, Explorer registration, and retained settings and pairing. Check that a dedicated Personal test pair still syncs alongside a work pair. |
 
-Run this command after performing the cases you want to report. Press **Enter** at the first prompt for a manual-only report. Enter an outcome for each case you performed and skip the rest.
+After performing a group, run the reporter. Enter an outcome for each case you performed and skip the rest. If a case fails or is blocked, choose the closest symptom. Include the actual session count for any RDS load case you mark as passed.
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\microsoft365-community.ps1 -ManualMatrix -AccountKind Work
+powershell -NoProfile -ExecutionPolicy Bypass -File .\microsoft365-community.ps1 -ManualGroup Recovery -ManualTarget Business -ManualBuild Bundle -AccountKind Work
 ```
 
 ## Supply inputs on the command line
@@ -95,6 +97,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\microsoft365-community.ps1
 - Use `-CheckTimeoutSeconds` to change the wait for an individual command, including a browser sign-in. The default is 120 seconds. Use `-InventoryPageLimit` to change the number of resume pages checked for each drive. The default is eight.
 - Use `-ReportPath` to choose a new file path. Omit it to use the default file name.
 - If your suite includes the write checks, pass `-WriteChecks` and the exact `-LabFolderName`. Give each check more time with `-CheckTimeoutSeconds` if the sandbox connection is slow.
+- Use `-ManualGroup` to record one group or `-ManualMatrix` to record all groups. Include the three lab IDs in the same invocation to combine live automated checks and manual results.
+- Use `-ManualTarget Business`, `SharePoint`, or `Both` to record the target of the manual checks.
+- Use `-ManualBuild Bundle` when you test the ZIP's executables. For a signed installer or source build, use `-ManualBuild SignedInstaller` or `Source` with the full source commit in `-ManualBuildCommit` if you have it.
+- For RDS, use `-ManualProfile Persistent`, `Container`, or `Nonpersistent` when you know how the profiles are stored.
 - To run offline without script prompts, pass `-NoPrompt` and omit all three IDs.
 
 ## Build from source if the artifact is unavailable
@@ -110,7 +116,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\powershell\micro
 
 ## Read and send the report
 
-Open the JSON file in a text editor. The report has `schema_version` `2` and records the bundle's source commit in `build_commit`. A source build can leave `build_commit` empty. The report records your `account_kind`, the Windows build number, client or server edition, whether Windows is 64-bit, and a Remote Desktop session flag. Each row has an `id`, `status`, `reason`, `duration_ms`, and `evidence`. The evidence field distinguishes `automated` checks from `tester_observed` results. Some rows include numeric or Boolean `metrics`. The `summary` counts results by status. Validate each report against the bundled `microsoft365-community-report.schema.json` before importing it. Use `run_id` to identify a report and `results[].id` to identify a check.
+The report has `schema_version` `3` and records the reporter bundle's source commit in `build_commit`. For manual tests, `manual.tested_commit` identifies the build under test when known. Each result has an `id`, `status`, `reason`, `duration_ms`, and `evidence`. The evidence field distinguishes `automated` checks from `tester_observed` results. Some rows include numeric or Boolean `metrics`. The `summary` counts results by status. Validate each report against the schema included with its bundle before importing it. Use `run_id` to identify a report and `results[].id` to identify a check.
 
 | Status | Meaning |
 | --- | --- |

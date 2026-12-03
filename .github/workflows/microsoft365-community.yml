@@ -45,7 +45,7 @@ jobs:
             powershell -NoProfile -ExecutionPolicy Bypass -File .\microsoft365-community.ps1 -NoPrompt -ReportPath $reportPath
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
-            if ($report.schema_version -ne 2 -or $report.summary.pass -ne 7 -or $report.summary.fail -ne 0 -or $report.build_commit -ne $env:GITHUB_SHA) {
+            if ($report.schema_version -ne 3 -or $report.summary.pass -ne 7 -or $report.summary.fail -ne 0 -or $report.build_commit -ne $env:GITHUB_SHA) {
               throw 'The bundled runner failed its offline checks.'
             }
           } finally {

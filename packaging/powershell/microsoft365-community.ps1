@@ -16,6 +16,16 @@ param(
     [string] $LabFolderName,
     [switch] $WriteChecks,
     [switch] $ManualMatrix,
+    [ValidateSet('All', 'Accounts', 'Policy', 'Recovery', 'Explorer', 'Rds', 'Installer')]
+    [string] $ManualGroup = 'All',
+    [ValidateSet('Unspecified', 'Business', 'SharePoint', 'Both')]
+    [string] $ManualTarget = 'Unspecified',
+    [ValidateSet('Unspecified', 'Bundle', 'SignedInstaller', 'Source')]
+    [string] $ManualBuild = 'Unspecified',
+    [ValidatePattern('^[0-9a-fA-F]{40}$')]
+    [string] $ManualBuildCommit,
+    [ValidateSet('Unspecified', 'Persistent', 'Container', 'Nonpersistent')]
+    [string] $ManualProfile = 'Unspecified',
     [ValidateSet('Unspecified', 'Work', 'School', 'Guest')]
     [string] $AccountKind = 'Unspecified',
     [ValidateRange(1, 300)]
@@ -27,6 +37,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 if (!$CliPath) { $CliPath = Join-Path $PSScriptRoot 'oneup.exe' }
+if ($PSBoundParameters.ContainsKey('ManualGroup')) { $ManualMatrix = $true }
 $AccountKind = @{ unspecified = 'Unspecified'; work = 'Work'; school = 'School'; guest = 'Guest' }[$AccountKind]
 $runId = [Guid]::NewGuid().ToString('N')
 $results = [ordered]@{}
@@ -127,7 +138,11 @@ function Invoke-Probe($Id, [string[]] $Command, [scriptblock] $Validate, [string
         if ($ExpectedRefusal -and $response.stderr -match $ExpectedRefusal) {
             Add-Result $Id 'pass' 'refused_as_expected' $clock.ElapsedMilliseconds
         } else {
-            $status = if ($reason -in @('office_type', 'file_size_limit')) { 'unsupported' } else { 'fail' }
+            $status = if ($reason -in @('office_type', 'file_size_limit')) {
+                'unsupported'
+            } elseif ($Id -eq 'drive_discovery' -and $AccountKind -eq 'Guest' -and $reason -eq 'no_business_drive') {
+                'blocked'
+            } else { 'fail' }
             Add-Result $Id $status $reason $clock.ElapsedMilliseconds
         }
         return
@@ -299,15 +314,31 @@ function Save-Report($Stream) {
             'LanmanNT' { $windowsKind = 'server' }
         }
     } catch { }
+    $windowsBuild = [Environment]::OSVersion.Version.Build
+    try {
+        $reported = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name CurrentBuildNumber
+        $build = 0
+        if ([int]::TryParse([string]$reported, [ref]$build) -and $build -gt 0) { $windowsBuild = $build }
+    } catch { }
     $environment = [ordered]@{
-        windows_build = [Environment]::OSVersion.Version.Build
+        windows_build = $windowsBuild
         windows_kind = $windowsKind
         is_64_bit = [Environment]::Is64BitOperatingSystem
         remote_desktop = [bool] ($env:SESSIONNAME -match '^RDP-')
     }
     $report = [ordered]@{
-        schema_version = 2; run_id = $runId; build_commit = $commit; account_kind = $AccountKind
+        schema_version = 3; run_id = $runId; build_commit = $commit; account_kind = $AccountKind
         environment = $environment; summary = $summary; results = @($results.Values)
+    }
+    if ($ManualMatrix -and !$NoPrompt) {
+        $manualCommit = if ($ManualBuildCommit) { $ManualBuildCommit.ToLowerInvariant() } elseif ($ManualBuild -eq 'Bundle') { $commit } else { $null }
+        $report.manual = [ordered]@{
+            group = $ManualGroup.ToLowerInvariant()
+            target = $ManualTarget.ToLowerInvariant()
+            build_kind = if ($ManualBuild -eq 'SignedInstaller') { 'signed_installer' } else { $ManualBuild.ToLowerInvariant() }
+            tested_commit = $manualCommit
+            profile = $ManualProfile.ToLowerInvariant()
+        }
     }
     $json = ConvertTo-Json -InputObject $report -Depth 6
     $bytes = [Text.Encoding]::UTF8.GetBytes($json + "`n")
@@ -359,7 +390,7 @@ try {
         }
     }
     if ($results['cli_org_check'].status -eq 'pass') {
-        if (!$NoPrompt -and !$ClientId -and !$TenantId -and !$UserId -and (Read-Host 'Run live checks with a dedicated test account? [y/N]') -eq 'y') {
+        if (!$NoPrompt -and !$ManualMatrix -and !$ClientId -and !$TenantId -and !$UserId -and (Read-Host 'Run live checks with a dedicated test account? [y/N]') -eq 'y') {
             $ClientId = Read-Host 'Lab application client ID'
             $TenantId = Read-Host 'Directory tenant ID'
             $UserId = Read-Host 'Test user object ID'
@@ -415,7 +446,7 @@ try {
             Invoke-Target 'sharepoint' $LibraryDriveId 'no_unique_test_library'
         }
     }
-    if ($ManualMatrix -and !$NoPrompt) { Read-ManualMatrix }
+    if ($ManualMatrix -and !$NoPrompt) { Read-ManualMatrix $ManualGroup }
 } catch {
     Add-Result 'runner' 'fail' 'runner_error'
 } finally {
@@ -444,8 +475,12 @@ try {
                 }
             }
         }
-        foreach ($case in $manualCases.Keys) {
-            if (!$results.Contains($case)) { Add-Result $case 'skipped' 'manual_check_not_recorded' 0 $null 'tester_observed' }
+        $selectedCases = Get-ManualCases $ManualGroup
+        foreach ($case in (Get-ManualCases).Keys) {
+            if (!$results.Contains($case)) {
+                $reason = if ($ManualMatrix -and !$NoPrompt -and !$selectedCases.Contains($case)) { 'manual_group_not_selected' } else { 'manual_check_not_recorded' }
+                Add-Result $case 'skipped' $reason 0 $null 'tester_observed'
+            }
         }
         Save-Report $stream
     } finally {
