@@ -617,6 +617,41 @@ impl Ops<'_> {
         Ok(v.and_then(|b| b.try_into().ok()))
     }
 
+    /// Drops the hash when a read can no longer vouch for the current file.
+    pub fn local_hash_forget(&self, id: u128) -> Result<()> {
+        self.c.prepare_cached("DELETE FROM local_hash WHERE file_id = ?1")?.execute([self.keys.blob(id)])?;
+        Ok(())
+    }
+
+    /// An observed write invalidates the hash used to recheck an upload,
+    /// even if the writer put the old size and last-write time back.
+    pub fn forget_upload_recheck(&self, id: u128) -> Result<()> {
+        self.c
+            .prepare_cached(
+                "DELETE FROM local_hash WHERE file_id = ?1 AND EXISTS (
+                    SELECT 1 FROM synced_item WHERE local_id = ?1 AND local_mtime = ?2
+                )",
+            )?
+            .execute(params![self.keys.blob(id), oneup_sync::STAMP_UNKNOWN])?;
+        Ok(())
+    }
+
+    /// A write can leave the same size and last-write time. Keep the cloud's
+    /// agreed version, but require another local hash before treating it as equal.
+    pub fn invalidate_same_stamp(&self, id: u128, size: i64, mtime: i64) -> Result<()> {
+        let changed = self
+            .c
+            .prepare_cached(
+                "UPDATE synced_item SET local_mtime = ?1
+             WHERE local_id = ?2 AND size = ?3 AND local_mtime = ?4 AND local_mtime != ?1 AND qxh IS NOT NULL",
+            )?
+            .execute(params![oneup_sync::STAMP_UNKNOWN, self.keys.blob(id), size, mtime])?;
+        if changed != 0 {
+            self.local_hash_forget(id)?;
+        }
+        Ok(())
+    }
+
     /// Stores the keyed hash of the decrypted content local file `id` got
     /// or sent while it had exactly this `size` and `mtime` (vault pairs).
     pub fn content_mac_put(&self, id: u128, size: i64, mtime: i64, mac: &Hash) -> Result<()> {

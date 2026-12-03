@@ -139,23 +139,27 @@ pub fn classify(e: &anyhow::Error) -> Kind {
     for c in e.chain() {
         let found = if c.is::<crate::sync::NotPaired>() {
             Some(Kind::Setup)
-        } else if c.is::<crate::sync::Halted>() {
+        } else if c.is::<crate::sync::Halted>()
+            || matches!(
+                c.downcast_ref::<oneup_local::observe::Error>(),
+                Some(oneup_local::observe::Error::NeedsRescan(oneup_local::observe::Rescan::RootGone))
+            )
+        {
             Some(Kind::Folder)
         } else if let Some(g) = c.downcast_ref::<oneup_graph::Error>() {
             graph_kind(g)
         } else if let Some(r) = c.downcast_ref::<reqwest::Error>() {
             (!r.is_builder() && !r.is_redirect() && (r.is_connect() || r.is_timeout() || r.is_request()))
                 .then_some(Kind::Offline)
+        } else if let Some(s) = store_error(c) {
+            store_kind(s)
         } else if let Some(r) = c.downcast_ref::<oneup_remote::Error>() {
             // Transparent variants: what they wrap isn't in the chain itself.
             match r {
                 oneup_remote::Error::Graph(g) => graph_kind(g),
-                oneup_remote::Error::Store(s) => store_kind(s),
                 oneup_remote::Error::Inconsistent(_) => Some(Kind::Records),
                 _ => None,
             }
-        } else if let Some(s) = c.downcast_ref::<oneup_store::Error>() {
-            store_kind(s)
         } else if let Some(x) = c.downcast_ref::<oneup_effects::Error>() {
             match x {
                 oneup_effects::Error::RootChanged(_) | oneup_effects::Error::OtherEngine(_) => Some(Kind::Folder),
@@ -179,6 +183,22 @@ pub fn classify(e: &anyhow::Error) -> Kind {
         }
     }
     kind
+}
+
+/// Store errors wrapped by transparent variants may be absent from the
+/// error chain. Match their wrappers before deciding whether to retry.
+pub fn store_error<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a oneup_store::Error> {
+    use oneup_local::{observe::Error as Observe, scan::Error as Scan};
+    if let Some(oneup_remote::Error::Store(store)) = error.downcast_ref::<oneup_remote::Error>() {
+        return Some(store);
+    }
+    match error.downcast_ref::<Observe>() {
+        Some(Observe::Store(store) | Observe::Scan(Scan::Store(store))) => Some(store),
+        _ => match error.downcast_ref::<Scan>() {
+            Some(Scan::Store(store)) => Some(store),
+            _ => error.downcast_ref::<oneup_store::Error>(),
+        },
+    }
 }
 
 fn graph_kind(g: &oneup_graph::Error) -> Option<Kind> {
@@ -366,6 +386,8 @@ mod tests {
         );
         assert_eq!(classify(&err(std::io::Error::from_raw_os_error(112))), Kind::DiskFull);
         assert_eq!(classify(&err(oneup_effects::Error::RootChanged("moved"))), Kind::Folder);
+        let lost = oneup_local::observe::Error::NeedsRescan(oneup_local::observe::Rescan::RootGone);
+        assert_eq!(classify(&err(lost)), Kind::Folder);
         assert_eq!(
             classify(&err(crate::sync::Halted("the sync folder failed its identity check".into()))),
             Kind::Folder

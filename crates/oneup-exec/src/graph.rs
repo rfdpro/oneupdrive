@@ -637,6 +637,9 @@ async fn send_from<S: Session>(
         };
         let end_at = start + n as u64;
         let last = end_at == total;
+        if last {
+            src.release();
+        }
         if last && let Some((id, etag)) = replace {
             let now = match s.etag(id).await {
                 Ok(now) => now,
@@ -989,6 +992,7 @@ impl Cloud for GraphCloud {
             if read? != buf.len() {
                 return Err(short());
             }
+            src.release();
             let item = self.graph.upload_small(&parent.0, name, replace, &buf).await.map_err(map)?;
             self.timings.record("upload: one request", started);
             item
@@ -1325,6 +1329,8 @@ mod tests {
         pauses: Mutex<Vec<u32>>,
         /// Sends counted as retries.
         resent: Mutex<u32>,
+        /// A file source must release only when the last fragment is buffered.
+        released: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     }
 
     fn refused(status: u16) -> oneup_graph::Error {
@@ -1333,6 +1339,9 @@ mod tests {
 
     impl Session for Fake {
         async fn put(&self, start: u64, total: u64, bytes: &[u8]) -> oneup_graph::Result<Fragment> {
+            if let Some(released) = &self.released {
+                assert_eq!(released.load(std::sync::atomic::Ordering::Relaxed), start + bytes.len() as u64 == total,);
+            }
             *self.sends.lock().unwrap() += 1;
             if *self.gone.lock().unwrap() {
                 return Err(refused(404));
@@ -1442,6 +1451,38 @@ mod tests {
         let s = fake();
         send(&s, false, &c).await.unwrap();
         assert_eq!(s.puts.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_last_buffered_fragment_releases_its_file_before_sending() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Watched<'a> {
+            bytes: &'a [u8],
+            released: Arc<AtomicBool>,
+        }
+        impl std::io::Read for Watched<'_> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                assert!(!self.released.load(Ordering::Relaxed));
+                self.bytes.read(out)
+            }
+        }
+        impl Source for Watched<'_> {
+            fn release(&mut self) {
+                self.released.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let content = content();
+        let released = Arc::new(AtomicBool::new(false));
+        let mut source = Watched { bytes: &content, released: Arc::clone(&released) };
+        let session = Fake { released: Some(released), ..fake() };
+        let sizer = Mutex::new(Sizer::new(4 * UNIT));
+        let item =
+            send_session(&session, &sizer, Some(("F", "planned")), content.len() as u64, &mut source).await.unwrap();
+        assert_eq!(item.size, Some(content.len() as i64));
+        assert_eq!(*session.got.lock().unwrap(), content);
     }
 
     #[tokio::test]

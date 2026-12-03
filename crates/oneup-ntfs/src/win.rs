@@ -11,9 +11,10 @@ use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_CANNOT_BREAK_OPLOCK,
-    ERROR_CANNOT_GRANT_REQUESTED_OPLOCK, ERROR_DELETE_PENDING, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
-    ERROR_HANDLE_EOF, ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION, ERROR_NO_MORE_FILES, ERROR_OPLOCK_NOT_GRANTED,
-    ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, HANDLE, WIN32_ERROR,
+    ERROR_CANNOT_GRANT_REQUESTED_OPLOCK, ERROR_CLOUD_FILE_IN_USE, ERROR_DELETE_PENDING, ERROR_FILE_EXISTS,
+    ERROR_FILE_NOT_FOUND, ERROR_HANDLE_EOF, ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION, ERROR_NO_MORE_FILES,
+    ERROR_OPLOCK_NOT_GRANTED, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE, HANDLE,
+    WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, DELETE, ExtendedFileIdType, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
@@ -52,6 +53,26 @@ pub enum Error {
     DirParse(#[from] crate::dirent::DirParseError),
 }
 
+const BUSY_ERRORS: &[WIN32_ERROR] = &[
+    ERROR_SHARING_VIOLATION,
+    ERROR_LOCK_VIOLATION,
+    ERROR_OPLOCK_NOT_GRANTED,
+    ERROR_CANNOT_GRANT_REQUESTED_OPLOCK,
+    ERROR_CANNOT_BREAK_OPLOCK,
+    ERROR_CLOUD_FILE_IN_USE,
+    ERROR_USER_MAPPED_FILE,
+];
+
+/// Recognises the same sharing and oplock refusals on standard I/O paths.
+pub fn io_is_busy(error: &std::io::Error) -> bool {
+    error.raw_os_error().is_some_and(|raw| BUSY_ERRORS.iter().any(|code| raw as u32 == code.0))
+}
+
+/// Recognises the corresponding HRESULTs from Windows APIs.
+pub fn windows_error_is_busy(error: &windows::core::Error) -> bool {
+    BUSY_ERRORS.iter().any(|code| error.code() == code.to_hresult())
+}
+
 impl Error {
     /// Whether the OS refused access (ACLs), as opposed to the item being gone
     /// or the call failing for another reason. Scanners count these and move on.
@@ -68,13 +89,7 @@ impl Error {
     /// Another program has the item open in a way that excludes us (or,
     /// for [`Volume::open_watched`], mapped for writing).
     pub fn is_busy(&self) -> bool {
-        self.is(&[
-            ERROR_SHARING_VIOLATION,
-            ERROR_LOCK_VIOLATION,
-            ERROR_OPLOCK_NOT_GRANTED,
-            ERROR_CANNOT_GRANT_REQUESTED_OPLOCK,
-            ERROR_CANNOT_BREAK_OPLOCK,
-        ])
+        matches!(self, Self::Win32 { source, .. } if windows_error_is_busy(source))
     }
 
     /// The target name is taken.
@@ -382,6 +397,11 @@ impl Volume {
         let handle = open(Path::new(&device), FILE_TRAVERSE.0, FILE_FLAGS_AND_ATTRIBUTES(0))?;
         let hint = open(&root, FILE_READ_ATTRIBUTES.0, FILE_FLAG_BACKUP_SEMANTICS)?;
         Ok(Self { handle, hint, by_id: std::sync::atomic::AtomicU64::new(0) })
+    }
+
+    /// The serial of this open volume, even if its mount point changes.
+    pub fn serial(&self) -> Result<u64> {
+        file_id(&self.hint).map(|(serial, _)| serial)
     }
 
     /// How many times an item had to be opened by ID to be found or read

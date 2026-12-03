@@ -107,12 +107,12 @@ pub fn add(
     down: u64,
     extra: u64,
 ) -> oneup_store::Result<Usage> {
-    charge_owned(store, profile, month, None, up, down, extra)
+    store.write(|o| charge_record(o, profile, month, None, up, down, extra))
 }
 
-/// [`add`], the bytes taken from what `owner` had reserved.
-fn charge_owned(
-    store: &mut Store,
+/// Charges bytes against the reservation for `owner`, if it exists.
+fn charge_record(
+    o: &oneup_store::Ops<'_>,
     profile: &str,
     month: &str,
     owner: Option<&str>,
@@ -120,20 +120,18 @@ fn charge_owned(
     down: u64,
     extra: u64,
 ) -> oneup_store::Result<Usage> {
-    store.write(|o| {
-        let mut r = read_record(o, profile, month)?;
-        if up == 0 && down == 0 && extra == 0 {
-            return Ok(r.usage);
-        }
-        r.usage.up = r.usage.up.saturating_add(up);
-        r.usage.down = r.usage.down.saturating_add(down);
-        r.usage.extra = r.usage.extra.saturating_add(extra);
-        if let Some(own) = owner.and_then(|w| r.reserved.get_mut(w)) {
-            *own = own.saturating_sub(up.saturating_add(down));
-        }
-        write_record(o, profile, &r)?;
-        Ok(r.usage)
-    })
+    let mut r = read_record(o, profile, month)?;
+    if up == 0 && down == 0 && extra == 0 {
+        return Ok(r.usage);
+    }
+    r.usage.up = r.usage.up.saturating_add(up);
+    r.usage.down = r.usage.down.saturating_add(down);
+    r.usage.extra = r.usage.extra.saturating_add(extra);
+    if let Some(own) = owner.and_then(|w| r.reserved.get_mut(w)) {
+        *own = own.saturating_sub(up.saturating_add(down));
+    }
+    write_record(o, profile, &r)?;
+    Ok(r.usage)
 }
 
 /// The reservations of agents no longer running (`alive`; never
@@ -318,10 +316,23 @@ impl Ledger {
     /// Adds what went since the last charge to the profile in effect
     /// meanwhile, taken from what this agent reserved.
     pub fn charge(&mut self) -> oneup_store::Result<()> {
+        self.charge_with_wait(true)
+    }
+
+    /// Mid-round accounting shouldn't stall every in-flight operation behind
+    /// a database writer. The counter stays put if the write has to wait.
+    pub fn charge_nowait(&mut self) -> oneup_store::Result<()> {
+        self.charge_with_wait(false)
+    }
+
+    fn charge_with_wait(&mut self, wait: bool) -> oneup_store::Result<()> {
         let (up, down) = (self.counters)();
         let month = month_of(crate::control::now_ms());
         let (db, owner) = (&mut self.db, self.owner.as_str());
-        self.account.charge(up, down, |p, u, d| charge_owned(db, p, &month, Some(owner), u, d, 0).map(drop))
+        self.account.charge(up, down, |p, u, d| {
+            let write = |o: &oneup_store::Ops<'_>| charge_record(o, p, &month, Some(owner), u, d, 0).map(drop);
+            if wait { db.write(write) } else { db.try_write_now(write).map_err(|(_, e)| e)? }
+        })
     }
 
     /// Charge to `profile` from now on (charge first what went before);
@@ -448,6 +459,29 @@ mod tests {
         assert_eq!(load(&s, "metered", month).unwrap().up, 60);
     }
 
+    #[test]
+    fn mid_round_accounting_keeps_the_bytes_when_the_database_is_busy() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.db");
+        let sent = Arc::new(AtomicU64::new(0));
+        let counters = Arc::clone(&sent);
+        let mut ledger =
+            Ledger::new(Store::open(&path, 1024).unwrap(), Box::new(move || (counters.load(Relaxed), 0)), "1".into());
+        ledger.switch("metered");
+        let lock = rusqlite::Connection::open(&path).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        sent.store(80, Relaxed);
+        assert!(ledger.charge_nowait().unwrap_err().is_busy());
+        lock.execute_batch("ROLLBACK").unwrap();
+        sent.store(100, Relaxed);
+        ledger.charge_nowait().unwrap();
+        let month = month_of(crate::control::now_ms());
+        assert_eq!(load(ledger.db(), "metered", &month).unwrap().up, 100);
+    }
+
     /// What went just before the agent stopped (a stop, an error that
     /// ends the attempt, a restart) is kept: the ledger charges once more
     /// as it goes.
@@ -491,7 +525,7 @@ mod tests {
         assert_eq!(reserve(&mut a, "metered", m, "A", 40 * MB, budget, &all).unwrap(), 20 * MB, "only what's left");
         assert_eq!(reserve(&mut b, "metered", m, "B", 1, budget, &all).unwrap(), 0);
         // B used 30 of its 40: it counts for both, and B's reservation shrinks.
-        charge_owned(&mut b, "metered", m, Some("B"), 10 * MB, 20 * MB, 0).unwrap();
+        b.write(|o| charge_record(o, "metered", m, Some("B"), 10 * MB, 20 * MB, 0)).unwrap();
         assert_eq!(load(&a, "metered", m).unwrap().total(), 30 * MB);
         assert_eq!(left_for(&a, "metered", m, "A", budget).unwrap(), 100 * MB - 30 * MB - 10 * MB);
         // B stops: what it didn't use goes back to A.

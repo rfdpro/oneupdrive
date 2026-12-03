@@ -114,6 +114,7 @@ struct State {
     stall: Option<String>,
     finished_during_stall: Option<usize>,
     saved_meanwhile: Option<SaveDuringUpload>,
+    release_uploads: bool,
     /// The next folder made with this name finds it taken: someone made it
     /// in OneDrive meanwhile (it then exists, empty).
     beaten: Option<String>,
@@ -620,6 +621,9 @@ impl Fake {
         // One more than is left: a file longer than its size shows.
         let (rest, read) = src.fill(vec![0; size - first + 1], size - first + 1).await;
         content.extend_from_slice(&rest[..read?]);
+        if last.is_some() || self.0.lock().unwrap().release_uploads {
+            src.release();
+        }
         if let Some(s) = last {
             s.save();
         }
@@ -1320,7 +1324,14 @@ impl Sync {
             let reader = std::sync::Mutex::new(reader);
             fs.set_locator(Box::new(move |id| reader.lock().unwrap().read(|o| o.local_path_of(id.0)).unwrap()));
         }
-        let obs = Observer::open(store, Config::new(rules.clone())).unwrap();
+        let obs = Observer::open(
+            store,
+            Config {
+                check_plaintext_writes: fs.on_demand() && cloud.content_key().is_none(),
+                ..Config::new(rules.clone())
+            },
+        )
+        .unwrap();
         (obs, Executor::new(fs, cloud.clone(), rules))
     }
 
@@ -1461,6 +1472,14 @@ impl Sync {
     /// [`Sync::attempt`], the executor asking `may_run` before each
     /// operation (as the agent's pause does).
     async fn attempt_checked(&mut self, may_run: &(dyn Fn(&Op) -> bool + std::marker::Sync)) -> Report {
+        self.attempt_prioritized(may_run, &|| true).await
+    }
+
+    async fn attempt_prioritized(
+        &mut self,
+        may_run: &(dyn Fn(&Op) -> bool + std::marker::Sync),
+        may_start: &(dyn Fn() -> bool + std::marker::Sync),
+    ) -> Report {
         self.obs.catch_up().unwrap();
         // Reading OneDrive's changes is a request too (the delta listing).
         self.cloud.request().await;
@@ -1653,7 +1672,8 @@ impl Sync {
         };
         let ats: Vec<(Op, String)> =
             r.approved.iter().filter_map(|a| a.at().map(|at| (a.op().clone(), at.to_string()))).collect();
-        let report = self.exec.run_following(store, r.approved, &count, may_run, &follow, self.follow_max).await;
+        let report =
+            self.exec.run_prioritized(store, r.approved, &count, may_run, &follow, self.follow_max, may_start).await;
         if let Some(w) = &mut self.stops.window {
             for op in &report.done {
                 w.add_op(op, &[]);
@@ -1695,7 +1715,7 @@ impl Sync {
         let followed = followed.into_inner().unwrap();
         let (planned, order) = (planned + followed.len(), [order, followed].concat());
         // Progress counts every operation once, batched or not.
-        if report.halted.is_none() {
+        if report.halted.is_none() && !report.yielded {
             let counted = counted.into_inner();
             assert_eq!(counted, planned, "progress count");
             let ended = report.done.len() + report.skipped.len() + report.failed.len() + report.not_run.len();
@@ -1716,7 +1736,12 @@ impl Sync {
         // mark its folder again, so its marks stay for the retry; so do a
         // batch waiting for the user's decision and what wasn't run (as
         // `oneup sync` does).
-        if report.halted.is_none() && report.skipped.is_empty() && report.not_run.is_empty() && !awaiting {
+        if report.halted.is_none()
+            && !report.yielded
+            && report.skipped.is_empty()
+            && report.not_run.is_empty()
+            && !awaiting
+        {
             store.write(|o| o.dirty_clear(scope.upto)).unwrap();
             self.planned_rules = fingerprint;
         }
@@ -2672,6 +2697,88 @@ async fn a_file_held_open_is_retried_not_forced() {
     assert_eq!(std::fs::read(s.p("locked.txt")).unwrap(), b"two");
 }
 
+#[tokio::test]
+async fn journal_pressure_leaves_new_uploads_for_the_next_round() {
+    use oneup_local::observe::{JournalPump, JournalTail};
+    use std::os::windows::process::CommandExt;
+    use std::sync::OnceLock;
+
+    let cloud = Fake::new();
+    let mut s = Sync::new("journal-pressure", cloud.clone());
+    s.exec.set_parallel(oneup_exec::Parallel::ONE);
+    write(&s.p("first.txt"), b"first");
+    write(&s.p("second.txt"), b"second");
+    s.obs.catch_up().unwrap();
+    let before = s.obs.position();
+    let started = s.obs.store().read(|o| o.local_root()).unwrap().unwrap().started_at_ms;
+    let replay = Arc::new(OnceLock::new());
+    let captured = Arc::clone(&replay);
+    let root = s.dir.0.clone();
+    cloud.0.lock().unwrap().during_upload = Some(Box::new(move || {
+        let mut tail = JournalTail::open(&root, Some(before)).unwrap();
+        assert_eq!(tail.position(), before);
+        let burst = std::process::Command::new("cmd.exe")
+            .current_dir(&root)
+            .raw_arg("/D /C for /L %i in (1,1,64) do @echo changed>burst-%i.txt")
+            .status()
+            .unwrap();
+        assert!(burst.success());
+
+        let target = tail.position().1 + tail.behind().unwrap();
+        let mut reads = Vec::new();
+        let mut records = 0;
+        while tail.position().1 < target {
+            let read = tail.next(false).unwrap();
+            assert!(!read.lost && read.end > read.start.1);
+            records += read.records.len();
+            assert!(records < 16_384, "unrelated volume activity overwhelmed the test burst");
+            reads.push(read);
+        }
+        assert!(records >= 64);
+        // Reserve space for the host's other journal activity and still cross half capacity.
+        let (buffer, feed) = JournalPump::live(records + records / 2);
+        for read in reads {
+            feed.publish(&read);
+        }
+        assert!(buffer.needs_replay());
+        assert!(captured.set((buffer, tail.position())).is_ok());
+    }));
+    let may_start = || replay.get().is_none_or(|(buffer, _)| !buffer.needs_replay());
+    let yielded = s.attempt_prioritized(&|_| true, &may_start).await;
+    assert!(yielded.yielded);
+    assert_eq!(yielded.done.iter().filter(|op| matches!(op, Op::Upload { .. })).count(), 1);
+    assert_eq!(cloud.tree().len(), 1);
+
+    let (buffer, (journal, target)) = replay.get().unwrap();
+    s.obs.catch_up_live(buffer).unwrap();
+    let root = s.obs.store().read(|o| o.local_root()).unwrap().unwrap();
+    assert!(root.journal.is_some_and(|(id, usn)| id == *journal && usn >= *target && usn > before.1));
+    assert_eq!(root.started_at_ms, started, "replay used the existing scan");
+    assert!(!buffer.needs_replay());
+    s.settle().await;
+    let synced = cloud.tree();
+    assert_eq!(synced.len(), 66);
+    assert_eq!(synced, local_tree(&s.dir.0));
+}
+
+#[tokio::test]
+async fn a_locked_root_marker_defers_the_round_until_it_can_be_verified() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let cloud = Fake::new();
+    let mut s = Sync::new("locked-root-marker", cloud.clone());
+    write(&s.p("file.txt"), b"here");
+    let marker = s.p(oneup_rules::ENGINE_DIR).join("root.marker");
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(marker).unwrap();
+    let waited = s.attempt().await;
+    assert!(matches!(waited.retry_halt, Some(oneup_exec::RetryHalt::Root)), "{waited:?}");
+    assert!(waited.done.is_empty());
+    assert!(!cloud.tree().contains_key("/file.txt"));
+    drop(held);
+    s.settle().await;
+    assert_eq!(cloud.tree()["/file.txt"].as_deref(), Some(&b"here"[..]));
+}
+
 /// A pause of changes to OneDrive that comes while a round runs stops the
 /// round's OneDrive changes before the next one, batched or not: the rest
 /// aren't run (neither skipped nor failed), changes to this PC go on, and
@@ -3595,6 +3702,51 @@ fn app_append(p: &Path, text: &str) {
     assert!(st.unwrap().success());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_demand_a_same_stamp_save_is_not_marked_as_the_uploaded_version() {
+    let cloud = Fake::new();
+    let (_od, mut s) = on_demand_sync("same-stamp-marker", &cloud);
+    let path = s.p("doc.txt");
+    write(&path, b"previous");
+    s.quiesce().await;
+    let info = placeholder(&path);
+    assert!(info.in_sync && info.on_disk == 8);
+    assert_eq!(cloud.tree()["/doc.txt"].as_deref(), Some(&b"previous"[..]));
+    let volume = oneup_ntfs::win::Volume::open_containing(&path).unwrap();
+    let handle = oneup_ntfs::win::open_path_for_attributes(&path).unwrap();
+    let id = oneup_ntfs::win::file_id(&handle).unwrap().1;
+    let before = oneup_ntfs::win::stat_handle(&handle, id).unwrap().unwrap();
+    drop(handle);
+    let pre = oneup_sync::LocalPre { id: LocalId(id.0), stamp: Some((8, before.modified)) };
+    let version = oneup_effects::Version {
+        identity: oneup_cfapi::identity::Identity::decode(&info.identity).unwrap(),
+        modified: before.modified,
+    };
+
+    let saved = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$p=$env:ONEUP_TEST_FILE; $time=[IO.File]::GetLastWriteTimeUtc($p); \
+             $f=[IO.File]::Open($p,[IO.FileMode]::Open,[IO.FileAccess]::Write); \
+             try { $bytes=[Text.Encoding]::ASCII.GetBytes('modified'); $f.Write($bytes,0,$bytes.Length) } finally { $f.Dispose() }; \
+             [IO.File]::SetLastWriteTimeUtc($p,$time)",
+        ])
+        .env("ONEUP_TEST_FILE", &path)
+        .status()
+        .unwrap();
+    assert!(saved.success());
+    assert_eq!(volume.stat_by_id(id).unwrap().unwrap().modified, before.modified);
+    assert!(!placeholder(&path).in_sync);
+    assert!(matches!(s.exec.local().mark_uploaded(&pre, &version), Err(oneup_effects::Error::Changed)));
+    assert!(!placeholder(&path).in_sync, "the old upload must not mark the edit in sync");
+
+    s.quiesce().await;
+    assert_eq!(cloud.tree()["/doc.txt"].as_deref(), Some(&b"modified"[..]));
+    assert!(placeholder(&path).in_sync);
+}
+
 impl Sync {
     /// Rounds until one does nothing (without reading local files, which
     /// would hydrate placeholders).
@@ -3658,12 +3810,23 @@ async fn on_demand_placeholders_follow_both_sides() {
     assert!(cloud.holds(b"cloud b v1"));
 
     // A program edits a hydrated file; a new local file appears.
+    cloud.0.lock().unwrap().release_uploads = true;
     app_append(&pb, "edited here");
     write(&s.p("docs").join("new.txt"), b"made here");
+    let uploaded = s.round().await;
+    assert!(uploaded.done.iter().any(|op| matches!(op, Op::Upload { .. })), "{uploaded:?}");
+    let held = std::fs::File::open(&pb).unwrap();
+    let waited = s.round().await;
+    assert!(
+        waited.skipped.iter().any(|(op, why)| matches!((op, why), (Op::Hash(_), oneup_exec::Skip::Busy))),
+        "{waited:?}"
+    );
+    drop(held);
     s.quiesce().await;
     let sent = cloud.tree()["/b.txt"].clone().unwrap();
     assert!(String::from_utf8_lossy(&sent).contains("edited here"), "the edit was sent");
     assert!(placeholder(&pb).in_sync, "marked in sync after the upload");
+    assert!(placeholder(&s.p("docs").join("new.txt")).in_sync, "a new file was verified and converted");
 
     // A program saves it while it's being sent: the save goes through and
     // the saved version is sent next.
@@ -6749,6 +6912,7 @@ async fn everyday_a_rewind_ends_with_what_onedrive_no_longer_has() {
 
 #[tokio::test]
 async fn everyday_restoring_a_kept_copy_brings_it_back_on_both_sides() {
+    use std::os::windows::fs::OpenOptionsExt;
     let cloud = Fake::new();
     let mut s = Sync::new("everyday-restore-kept", cloud.clone());
     write(&s.p("docs/a.txt"), b"keep me");
@@ -6759,7 +6923,8 @@ async fn everyday_restoring_a_kept_copy_brings_it_back_on_both_sides() {
     assert!(!s.p("docs/a.txt").exists());
     let slot = s.exec.local().versions().unwrap().into_iter().find(|v| v.name == "a.txt").expect("kept");
     // A planned step, approved by the user's answer: unanswered, it stops.
-    s.extra = vec![oneup_exec::recover::kept_op(&slot.id, &s.exec.local().kept_target(&slot.id, None).unwrap())];
+    let restore = oneup_exec::recover::kept_op(&slot.id, &s.exec.local().kept_target(&slot.id, None).unwrap());
+    s.extra = vec![restore.clone()];
     s.unanswered = true;
     s.stops.allowed = true;
     let r = s.attempt().await;
@@ -6767,7 +6932,14 @@ async fn everyday_restoring_a_kept_copy_brings_it_back_on_both_sides() {
     assert!(s.stops.raised.iter().any(|b| b.kind == BreakerKind::Rewind), "a stop asks");
     s.stops.raised.clear();
     s.stops.allowed = false;
-    s.extra = vec![oneup_exec::recover::kept_op(&slot.id, &s.exec.local().kept_target(&slot.id, None).unwrap())];
+    s.extra = vec![restore.clone()];
+    let kept = s.p(oneup_rules::ENGINE_DIR).join("versions").join(&slot.id).join(&slot.name);
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(kept).unwrap();
+    let waited = s.round().await;
+    assert!(waited.skipped.contains(&(restore.clone(), oneup_exec::Skip::Busy)), "{waited:?}");
+    assert!(!s.p("docs/a.txt").exists());
+    drop(held);
+    s.extra = vec![restore];
     s.settle().await;
     assert_eq!(std::fs::read(s.p("docs/a.txt")).unwrap(), b"keep me");
     assert_eq!(cloud.tree()["/docs/a.txt"], Some(b"keep me".to_vec()), "uploaded again");

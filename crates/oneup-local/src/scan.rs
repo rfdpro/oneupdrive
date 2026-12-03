@@ -61,6 +61,8 @@ pub enum Error {
     Unsupported { path: PathBuf, source: win::Error },
     #[error(transparent)]
     Placeholders(#[from] oneup_cfapi::PlaceholderModeError),
+    #[error("couldn't start reading the change journal: {0}")]
+    Journal(#[source] Box<crate::observe::Error>),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -85,6 +87,8 @@ pub struct Config {
     /// then reads it at least this often, even on a slow or busy disk.
     /// `None`: no limit.
     pub list_budget: Option<Duration>,
+    /// The Synced tree uses plaintext hashes that journal-observed writes can invalidate.
+    pub check_plaintext_writes: bool,
 }
 
 /// The page cache a scan raises the store's to: 8 times what the memory
@@ -110,6 +114,7 @@ impl Config {
             buffer_bytes: 256 * 1024,
             cache_kib: None,
             list_budget: None,
+            check_plaintext_writes: false,
         }
     }
 }
@@ -213,13 +218,19 @@ impl Scan {
     /// Opens `path` for scanning: resumes a matching unfinished scan, or
     /// starts a new one (discarding whatever was stored before).
     pub fn open(store: Store, path: &Path, cfg: Config) -> Result<Self> {
-        Self::open_with(store, path, cfg, Opening::Any)
+        Self::open_with(store, path, cfg, Opening::Any, false).map(|(scan, _)| scan)
     }
 
     /// Like [`Self::open`], but refuses a different root before changing
     /// the stored tree. Automatic recovery must never adopt another folder.
     pub fn open_existing(store: Store, path: &Path, cfg: Config) -> Result<Self> {
-        Self::open_with(store, path, cfg, Opening::Existing)
+        Self::open_with(store, path, cfg, Opening::Existing, false).map(|(scan, _)| scan)
+    }
+
+    /// Starts the journal reader before rebuilding the local index, which can
+    /// itself take long enough for the journal to wrap.
+    pub fn open_recovery(store: Store, path: &Path, cfg: Config) -> Result<(Self, Option<JournalPump>)> {
+        Self::open_with(store, path, cfg, Opening::Existing, true)
     }
 
     /// Starts this scan over, from a new journal bookmark: after
@@ -228,10 +239,16 @@ impl Scan {
     pub fn restart(self) -> Result<Self> {
         let path = PathBuf::from(&self.root.path);
         let cfg = self.cfg.clone();
-        Self::open_with(self.into_store(), &path, cfg, Opening::Restart)
+        Self::open_with(self.into_store(), &path, cfg, Opening::Restart, false).map(|(scan, _)| scan)
     }
 
-    fn open_with(mut store: Store, path: &Path, cfg: Config, opening: Opening) -> Result<Self> {
+    fn open_with(
+        mut store: Store,
+        path: &Path,
+        cfg: Config,
+        opening: Opening,
+        recover: bool,
+    ) -> Result<(Self, Option<JournalPump>)> {
         // Before anything is looked at: otherwise Windows may disguise cloud
         // placeholders as ordinary files, in listings and on handles alike.
         oneup_cfapi::expose_placeholders()?;
@@ -257,8 +274,9 @@ impl Scan {
         let (volume_serial, root_id) = win::file_id(&handle)?;
         let normalized = win::final_path(&handle)?;
         drop(handle);
-        let volume = Volume::open_containing(&normalized)
-            .map_err(|source| Error::Unsupported { path: normalized.clone(), source })?;
+        let volume = Volume::open_containing(&normalized).map_err(|source| {
+            if source.is_busy() { Error::Io(source) } else { Error::Unsupported { path: normalized.clone(), source } }
+        })?;
         let other_engine = coexist::other_engine(&normalized);
 
         let rules = cfg.rules.fingerprint();
@@ -268,6 +286,7 @@ impl Scan {
         {
             return Err(Error::RootChanged);
         }
+        let journal = if recover { Some(volume.query_journal()?) } else { None };
         let start = match &previous {
             None => Start::Fresh,
             Some(p) if p.volume_serial != volume_serial || p.root_file_id != root_id.0 => {
@@ -283,6 +302,15 @@ impl Scan {
                 Start::Replaced(Replaced::ManagerChanged)
             }
             Some(p) if p.finished_at_ms.is_some() => Start::Replaced(Replaced::Finished),
+            Some(p)
+                if journal.as_ref().is_some_and(|j| {
+                    p.journal.is_none_or(|(id, usn)| {
+                        id != j.journal_id || usn < j.first_usn.max(j.lowest_valid_usn) || usn > j.next_usn
+                    })
+                }) =>
+            {
+                Start::Replaced(Replaced::JournalLost)
+            }
             Some(_) => Start::Resumed,
         };
 
@@ -291,8 +319,10 @@ impl Scan {
         } else {
             // Take the journal position *first*, so every change made during
             // the scan is still in the journal afterwards (if it doesn't wrap).
-            let journal = volume.query_journal().ok().map(|j| (j.journal_id, j.next_usn));
-            let root = LocalRoot {
+            // Take a fresh bookmark after the checks on the previous scan.
+            let journal = if recover { Some(volume.query_journal()?) } else { volume.query_journal().ok() };
+            let journal = journal.map(|j| (j.journal_id, j.next_usn));
+            LocalRoot {
                 path: normalized.to_string_lossy().into_owned(),
                 volume_serial,
                 root_file_id: root_id.0,
@@ -301,7 +331,20 @@ impl Scan {
                 started_at_ms: now_ms(),
                 finished_at_ms: None,
                 sync_root_provider: other_engine.as_ref().map(OtherEngine::label),
-            };
+            }
+        };
+        let normal_cache_kib = store.cache_kib()?;
+        let pump = if recover {
+            root.journal
+                .map(|from| {
+                    JournalPump::start(Path::new(&root.path), from, JournalPump::records_for_cache(normal_cache_kib))
+                })
+                .transpose()
+                .map_err(|e| Error::Journal(Box::new(e)))?
+        } else {
+            None
+        };
+        if start != Start::Resumed {
             let root_row = LocalRow {
                 file_id: root_id.0,
                 parent_id: None,
@@ -316,6 +359,9 @@ impl Scan {
             };
             store.write(|o| {
                 o.local_begin(&root, &root_row)?;
+                if recover {
+                    o.local_recovery_begin()?;
+                }
                 // Scanning an online-only folder would make its provider
                 // download the folder's listing, so the root stays unlisted.
                 if classify::is_unpopulated(attributes, reparse_tag) {
@@ -324,29 +370,32 @@ impl Scan {
                 }
                 Ok(())
             })?;
-            root
-        };
+        } else if recover && !store.read(|o| o.local_recovery_pending())? {
+            store.write(|o| o.local_recovery_begin())?;
+        }
         tracing::info!(?start, "local scan opened");
         tracing::debug!(path = %root.path, "local scan root");
-        let normal_cache_kib = store.cache_kib()?;
         let scan_cache = cfg.cache_kib.unwrap_or_else(|| scan_cache_kib(normal_cache_kib));
         if scan_cache != normal_cache_kib {
             store.set_cache_kib(scan_cache)?;
         }
 
-        Ok(Self {
-            store,
-            volume,
-            buf: vec![0u8; cfg.buffer_bytes.max(4096)],
-            cfg,
-            root,
-            start,
-            other_engine,
-            progress: Arc::default(),
-            cancel: Arc::default(),
-            reader: None,
-            normal_cache_kib,
-        })
+        Ok((
+            Self {
+                store,
+                volume,
+                buf: vec![0u8; cfg.buffer_bytes.max(4096)],
+                cfg,
+                root,
+                start,
+                other_engine,
+                progress: Arc::default(),
+                cancel: Arc::default(),
+                reader: None,
+                normal_cache_kib,
+            },
+            pump,
+        ))
     }
 
     pub fn start(&self) -> Start {
@@ -396,7 +445,7 @@ impl Scan {
         let reader = self.reader.get_or_insert_with(|| Reader::new(bookmark));
         let target = reader.end(&self.volume)?;
         while reader.cursor < target && keep_going() {
-            let tree = Tree { root_id: self.root.root_file_id, rules: &self.cfg.rules, scanning: true };
+            let tree = Tree::new(self.root.root_file_id, &self.cfg, true);
             if !reader.apply_next(&mut self.store, &self.volume, tree, &mut self.buf, &mut ch)? {
                 break;
             }
@@ -421,7 +470,7 @@ impl Scan {
         let mut ch = Changes::default();
         let Some(bookmark) = self.root.journal else { return Ok(ch) };
         let reader = self.reader.get_or_insert_with(|| Reader::new(bookmark));
-        let tree = Tree { root_id: self.root.root_file_id, rules: &self.cfg.rules, scanning: true };
+        let tree = Tree::new(self.root.root_file_id, &self.cfg, true);
         let applied = apply_pumped(
             pump,
             reader,
@@ -431,6 +480,7 @@ impl Scan {
             &mut self.buf,
             &mut ch,
             &keep_going,
+            None,
             |_, _| Ok(()),
         );
         self.root.journal = Some((reader.journal_id, reader.cursor));
@@ -497,6 +547,7 @@ pub(crate) fn list_queued(
                 pending += entries.len();
                 listed.push((id, depth, Some(entries)));
             }
+            Err(e) if e.is_busy() => return Err(e.into()),
             Err(e) => {
                 // Usually access denied; also a folder deleted since it was
                 // queued. Either way: record it, count it, move on.

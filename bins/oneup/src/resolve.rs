@@ -392,12 +392,15 @@ pub fn apply_queued(store: &mut Store, backup: bool, present: &dyn Fn(LocalId) -
     Ok(out)
 }
 
-/// After a round: the renames it ran (done, skipped or failed; the round's
-/// report says how) leave the queue. One the round didn't get to stays.
+/// After a round: finished renames leave the queue. A busy file or a
+/// rename the round didn't get to keeps its original request.
 pub fn ran(store: &mut Store, applied: &[(Op, Request)], report: &oneup_exec::Report) -> Result<()> {
     let ran = |op: &Op| {
         report.done.contains(op)
-            || report.skipped.iter().any(|(o, _)| o == op)
+            || report
+                .skipped
+                .iter()
+                .any(|(o, skip)| o == op && !matches!(skip, oneup_exec::Skip::Busy | oneup_exec::Skip::Database))
             || report.failed.iter().any(|(o, _)| o == op)
     };
     let gone: Vec<&Request> = applied.iter().filter(|(op, _)| ran(op)).map(|(_, r)| r).collect();
@@ -853,7 +856,10 @@ mod tests {
             dir: LocalId(1),
             name: "y".into(),
         };
-        let applied = [(op(7), rename), (op(8), other.clone())];
+        let applied = [(op(7), rename.clone()), (op(8), other.clone())];
+        let report = oneup_exec::Report { skipped: vec![(op(7), oneup_exec::Skip::Busy)], ..Default::default() };
+        ran(&mut s, &applied, &report).unwrap();
+        assert_eq!(s.read(queued).unwrap(), [rename, other.clone()], "busy: both requests still wait");
         let report = oneup_exec::Report { skipped: vec![(op(7), oneup_exec::Skip::Changed)], ..Default::default() };
         ran(&mut s, &applied, &report).unwrap();
         assert_eq!(s.read(queued).unwrap(), [other], "not run yet: still waiting");

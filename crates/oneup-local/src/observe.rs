@@ -139,6 +139,8 @@ pub enum Error {
     Scan(#[from] crate::scan::Error),
     #[error("scan again ({0}): `oneup scan <folder>`")]
     NeedsRescan(Rescan),
+    #[error("a file or folder needed to apply changes is busy")]
+    Busy,
     /// The thread that reads the journal for a scan couldn't start.
     #[error("the change journal's reader couldn't start: {0}")]
     Thread(std::io::Error),
@@ -183,6 +185,8 @@ pub enum Stat {
     Gone,
     /// It exists but couldn't be read.
     Unreadable,
+    /// A temporary Windows sharing or lock refusal.
+    Busy,
 }
 
 /// An item to read, with what the store knows that lets it be read from
@@ -310,7 +314,7 @@ pub fn apply_records(
     stat: &mut dyn FnMut(&Lookup) -> Stat,
     ch: &mut Changes,
 ) -> Result<()> {
-    apply(o, Tree { root_id, rules, scanning: false }, records, stat, ch)
+    apply(o, Tree { root_id, rules, scanning: false, check_plaintext_writes: true }, records, stat, ch)
 }
 
 /// The tree a batch of records is applied to.
@@ -320,11 +324,19 @@ pub(crate) struct Tree<'a> {
     pub(crate) rules: &'a ExcludeSet,
     /// A scan is still listing it (see the module docs).
     pub(crate) scanning: bool,
+    check_plaintext_writes: bool,
+}
+
+#[cfg(windows)]
+impl<'a> Tree<'a> {
+    pub(crate) fn new(root_id: u128, cfg: &'a crate::Config, scanning: bool) -> Self {
+        Self { root_id, rules: &cfg.rules, scanning, check_plaintext_writes: cfg.check_plaintext_writes }
+    }
 }
 
 fn apply(
     o: &Ops<'_>,
-    Tree { root_id, rules, scanning }: Tree<'_>,
+    Tree { root_id, rules, scanning, check_plaintext_writes }: Tree<'_>,
     records: &[UsnRecord],
     stat: &mut dyn FnMut(&Lookup) -> Stat,
     ch: &mut Changes,
@@ -352,8 +364,12 @@ fn apply(
     // A write to a file's data: a hash of it made for finding duplicates no
     // longer stands, even if the write kept its size and put its time back.
     let data = reason::DATA_OVERWRITE | reason::DATA_EXTEND | reason::DATA_TRUNCATION;
+    let mut written = std::collections::HashSet::new();
     for r in records.iter().filter(|r| r.reason & data != 0) {
-        o.local_only_hash_forget(r.file_id.0)?;
+        if written.insert(r.file_id.0) {
+            o.local_only_hash_forget(r.file_id.0)?;
+            o.forget_upload_recheck(r.file_id.0)?;
+        }
     }
 
     for r in order.into_iter().map(|i| &records[i]) {
@@ -433,6 +449,7 @@ fn apply(
         let lookup = Lookup { id: r.file_id, parent: r.parent_id, names, list_upto: upto, listing_first };
         let entry = match stat(&lookup) {
             Stat::Found(e) if !e.name.is_empty() => e,
+            Stat::Busy => return Err(Error::Busy),
             Stat::Found(_) | Stat::Unreadable => {
                 ch.unreadable += 1;
                 continue;
@@ -440,6 +457,9 @@ fn apply(
             Stat::Gone => continue,
         };
         let row = classify::to_row(&entry, parent, parent == root_id, rules);
+        if check_plaintext_writes && row.kind == LocalKind::File && written.contains(&id) {
+            o.invalidate_same_stamp(id, row.size, row.mtime)?;
+        }
         ch.dirty.insert(parent);
         let was_listed = match &known {
             None => {
@@ -502,15 +522,15 @@ fn freed_names(o: &Ops<'_>, records: &[UsnRecord]) -> Result<HashMap<u128, Vec<S
 /// observer has read past them; past this, the oldest go, and their items
 /// are held after a rescan as they would be without the log.
 const SEEN_MAX: usize = 1 << 18;
+const RECENT_DELETES_MAX: usize = 1 << 15;
 
 /// Delete records of items in the trees, read by the journal watcher ahead
-/// of the observer (see the module docs). One per process
-/// ([`seen_deletes`]); a process without a watcher leaves it empty. File IDs
-/// belong to the volume, not the journal, so records from a journal since
-/// replaced still count: a rescan uses them all ([`note_seen_deletes`]).
+/// of the observer (see the module docs). One per watched root. File IDs
+/// belong to the volume, so records from its previous journal are eligible.
 #[derive(Debug, Default)]
 pub struct SeenDeletes {
     inner: Mutex<VecDeque<Segment>>,
+    recent: Mutex<VecDeque<(u64, i64, u128)>>,
 }
 
 /// One journal's records, oldest journal first.
@@ -526,11 +546,23 @@ struct Segment {
 
 impl SeenDeletes {
     pub const fn new() -> Self {
-        Self { inner: Mutex::new(VecDeque::new()) }
+        Self { inner: Mutex::new(VecDeque::new()), recent: Mutex::new(VecDeque::new()) }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<Segment>> {
         self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Keeps recent raw deletes while the worker looks up synced items.
+    /// Recovery can still verify them if the worker is delayed or full.
+    pub fn capture(&self, journal_id: u64, records: &[UsnRecord]) {
+        if records.is_empty() {
+            return;
+        }
+        let mut recent = self.recent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        recent.extend(records.iter().filter(|r| r.has(reason::FILE_DELETE)).map(|r| (journal_id, r.usn, r.file_id.0)));
+        let excess = recent.len().saturating_sub(RECENT_DELETES_MAX);
+        recent.drain(..excess);
     }
 
     /// Records that journal `journal_id` holds a delete record for `id` at
@@ -564,12 +596,21 @@ impl SeenDeletes {
         while seg.ids.front().is_some_and(|&(usn, _)| usn < seg.floor) {
             seg.ids.pop_front();
         }
+        self.recent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|&(id, usn, _)| id != journal_id || usn >= seg.floor);
     }
 
-    /// Every record held, of any journal, oldest first: (journal, USN, ID).
+    /// Every record held, keyed by journal, USN, and file ID.
     pub fn pending(&self) -> Vec<(u64, i64, u128)> {
         let s = self.lock();
-        s.iter().flat_map(|g| g.ids.iter().map(|&(usn, id)| (g.journal_id, usn, id))).collect()
+        let mut pending: Vec<_> =
+            s.iter().flat_map(|g| g.ids.iter().map(|&(usn, id)| (g.journal_id, usn, id))).collect();
+        pending.extend(self.recent.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().copied());
+        pending.sort_unstable();
+        pending.dedup();
+        pending
     }
 
     /// Forgets `done` (from [`SeenDeletes::pending`]) once acted on, and
@@ -578,12 +619,21 @@ impl SeenDeletes {
     /// is still refused.
     pub fn acknowledge(&self, done: &[(u64, i64, u128)]) {
         let mut s = self.lock();
+        let mut last_by_journal = HashMap::<u64, i64>::new();
+        for &(id, usn, _) in done {
+            let last = last_by_journal.entry(id).or_insert(usn);
+            *last = (*last).max(usn);
+        }
         for g in s.iter_mut() {
-            let Some(last) = done.iter().filter(|d| d.0 == g.journal_id).map(|d| d.1).max() else { continue };
+            let Some(&last) = last_by_journal.get(&g.journal_id) else { continue };
             while g.ids.front().is_some_and(|&(usn, _)| usn <= last) {
                 g.ids.pop_front();
             }
         }
+        self.recent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|&(id, usn, _)| last_by_journal.get(&id).is_none_or(|&last| usn > last));
     }
 
     /// The IDs held from journal `journal_id`.
@@ -597,7 +647,7 @@ impl SeenDeletes {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.len() == 0 && self.recent.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
     }
 }
 
@@ -612,13 +662,6 @@ fn segment(s: &mut VecDeque<Segment>, journal_id: u64) -> &mut Segment {
         }
     };
     &mut s[i]
-}
-
-static SEEN: SeenDeletes = SeenDeletes::new();
-
-/// This process's [`SeenDeletes`].
-pub fn seen_deletes() -> &'static SeenDeletes {
-    &SEEN
 }
 
 /// Keeps, in `seen`, the delete records among `records` (journal
@@ -659,7 +702,12 @@ pub fn remember_deletes(
 /// (`Ops::note_local_deleted`). Returns how many did.
 pub fn note_seen_deletes(store: &mut Store, seen: &SeenDeletes) -> oneup_store::Result<u64> {
     let Some(root) = store.read(|o| o.local_root())? else { return Ok(0) };
-    let pending = seen.pending();
+    let mut pending = seen.pending();
+    if let Some((journal, cursor)) = root.journal {
+        // The watcher can read beyond what the rescan replayed. Keep those
+        // records for the observer or the next recovery.
+        pending.retain(|&(id, usn, _)| id != journal || usn < cursor);
+    }
     if pending.is_empty() {
         return Ok(0);
     }
@@ -681,7 +729,7 @@ pub fn note_seen_deletes(store: &mut Store, seen: &SeenDeletes) -> oneup_store::
 #[cfg(windows)]
 pub use driver::Observer;
 #[cfg(windows)]
-pub use driver::{JournalPump, JournalTail, Tailed};
+pub use driver::{JournalFeed, JournalPump, JournalTail, Tailed};
 #[cfg(windows)]
 pub(crate) use driver::{Reader, apply_pumped};
 
@@ -801,6 +849,7 @@ mod driver {
     /// position after them.
     pub(crate) struct Pumped {
         pub(crate) records: Vec<UsnRecord>,
+        journal_id: u64,
         pub(crate) start: i64,
         pub(crate) next: i64,
     }
@@ -808,11 +857,14 @@ mod driver {
     /// What a [`JournalPump`]'s thread has read and its owner not yet taken.
     struct Queue {
         records: VecDeque<UsnRecord>,
+        journal_id: u64,
         /// The position of the first queued record (of the next read's,
         /// when none is queued).
         start: i64,
         /// The position after the last queued record.
         next: i64,
+        /// Direct replay can commit past the watcher without a contiguous queue.
+        applied: Option<(u64, i64)>,
         /// Records were lost: the journal turned over before they were read,
         /// or was replaced.
         lost: bool,
@@ -841,7 +893,52 @@ mod driver {
     /// pump's thread ends at once.
     pub struct JournalPump {
         shared: Shared,
-        thread: std::thread::JoinHandle<()>,
+        thread: Option<std::thread::JoinHandle<()>>,
+        high_water: Option<usize>,
+    }
+
+    /// Publishes records from the agent's existing blocking journal watcher.
+    pub struct JournalFeed {
+        shared: std::sync::Weak<(std::sync::Mutex<Queue>, std::sync::Condvar)>,
+        max_records: usize,
+    }
+
+    impl Drop for JournalFeed {
+        fn drop(&mut self) {
+            if let Some(shared) = self.shared.upgrade() {
+                let (lock, wake) = &*shared;
+                lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).closed = true;
+                wake.notify_all();
+            }
+        }
+    }
+
+    impl JournalFeed {
+        /// Keeps the newest contiguous records. The watcher must keep going
+        /// even when sync has no room for older records.
+        pub fn publish(&self, read: &Tailed) {
+            let Some(shared) = self.shared.upgrade() else { return };
+            let (lock, wake) = &*shared;
+            let mut q = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let from = read.start;
+            if read.lost || (q.journal_id, q.next) != from {
+                q.records.clear();
+                (q.journal_id, q.start) = from;
+            }
+            let floor = q.applied.filter(|&(id, _)| id == from.0).map_or(q.start, |(_, cursor)| cursor);
+            let unapplied = &read.records[read.records.partition_point(|r| r.usn < floor)..];
+            let skip = unapplied.len().saturating_sub(self.max_records);
+            let incoming = &unapplied[skip..];
+            let excess = (q.records.len() + incoming.len()).saturating_sub(self.max_records);
+            q.records.drain(..excess);
+            q.records.extend(incoming.iter().cloned());
+            q.next = read.end;
+            if excess > 0 || skip > 0 {
+                q.start = q.records.front().map_or(q.next, |r| r.usn);
+            }
+            q.start = q.start.max(floor.min(q.next));
+            wake.notify_all();
+        }
     }
 
     impl Drop for JournalPump {
@@ -852,6 +949,26 @@ mod driver {
     }
 
     impl JournalPump {
+        /// A bounded backlog fed by the existing watcher, without a second
+        /// reader or a timer. A missed range is detectable at replay.
+        pub fn live(max_records: usize) -> (Self, JournalFeed) {
+            let shared = Self::queue_at((0, 0));
+            let max_records = max_records.max(1);
+            let feed = JournalFeed { shared: std::sync::Arc::downgrade(&shared), max_records };
+            (Self { shared, thread: None, high_water: Some(max_records.div_ceil(2)) }, feed)
+        }
+
+        /// Leave half the live buffer available while operations already under way settle.
+        pub fn needs_replay(&self) -> bool {
+            self.high_water.is_some_and(|limit| self.waiting() >= limit)
+        }
+
+        /// Bounds the queue by the configured database cache. A record
+        /// takes about 100 bytes, including its place in the queue.
+        pub fn records_for_cache(cache_kib: u32) -> usize {
+            (cache_kib as usize * 1024 / 100).clamp(1 << 18, 1 << 22)
+        }
+
         /// Starts reading at `from`, on the volume holding `path`, queueing
         /// at most `max_records`. `NeedsRescan` if the journal no longer
         /// reaches back that far, or was replaced.
@@ -864,22 +981,63 @@ mod driver {
             if at.1 != from.1 {
                 return Err(Error::NeedsRescan(Rescan::JournalWrapped));
             }
-            let queue = Queue {
-                records: VecDeque::new(),
-                start: from.1,
-                next: from.1,
-                lost: false,
-                failed: None,
-                closed: false,
-            };
-            let shared: Shared = std::sync::Arc::new((std::sync::Mutex::new(queue), std::sync::Condvar::new()));
+            let shared = Self::queue_at(from);
             let theirs = std::sync::Arc::clone(&shared);
             let max_records = max_records.max(PUMP_CHUNK);
             let thread = std::thread::Builder::new()
                 .name("journal-pump".into())
                 .spawn(move || pump(&theirs, &mut tail, max_records))
                 .map_err(Error::Thread)?;
-            Ok(Self { shared, thread })
+            Ok(Self { shared, thread: Some(thread), high_water: None })
+        }
+
+        fn queue_at(from: (u64, i64)) -> Shared {
+            let queue = Queue {
+                records: VecDeque::new(),
+                journal_id: from.0,
+                start: from.1,
+                next: from.1,
+                applied: None,
+                lost: false,
+                failed: None,
+                closed: false,
+            };
+            std::sync::Arc::new((std::sync::Mutex::new(queue), std::sync::Condvar::new()))
+        }
+
+        /// A direct journal read or recovery may have applied part of the
+        /// backlog already. Leave just the records from its committed cursor.
+        fn align(&self, (id, cursor): (u64, i64)) -> bool {
+            let mut q = self.queue();
+            if id != q.journal_id || !(q.start..=q.next).contains(&cursor) {
+                return false;
+            }
+            while q.records.front().is_some_and(|r| r.usn < cursor) {
+                q.records.pop_front();
+            }
+            q.start = cursor;
+            // A burst's queue gives its memory back once applied.
+            if q.records.is_empty() && q.records.capacity() > 4 * PUMP_CHUNK {
+                q.records.shrink_to(PUMP_CHUNK);
+            }
+            self.shared.1.notify_all();
+            true
+        }
+
+        fn acknowledge_direct(&self, (id, cursor): (u64, i64), previous_feed: u64) {
+            let mut q = self.queue();
+            q.applied = Some((id, cursor));
+            if q.journal_id == id {
+                while q.records.front().is_some_and(|r| r.usn < cursor) {
+                    q.records.pop_front();
+                }
+                q.start = q.start.max(cursor.min(q.next));
+            } else if q.journal_id == previous_feed {
+                // This was already a different journal when direct replay
+                // began. Windows just confirmed that the observer's ID is current.
+                q.records.clear();
+                q.start = q.next;
+            }
         }
 
         /// Whether the thread lost records or stopped: reported before
@@ -893,7 +1051,7 @@ mod driver {
                 q.lost = true;
                 return Err(e.into());
             }
-            if self.thread.is_finished() {
+            if self.thread.as_ref().is_some_and(std::thread::JoinHandle::is_finished) {
                 q.lost = true;
                 return Err(Error::Thread(std::io::Error::other("the change journal's reader stopped")));
             }
@@ -907,7 +1065,12 @@ mod driver {
             let deadline = std::time::Instant::now() + limit;
             let mut q = self.queue();
             self.shared.1.notify_all();
-            while q.next < usn && !q.lost && q.failed.is_none() && !self.thread.is_finished() {
+            while !q.closed
+                && q.next < usn
+                && !q.lost
+                && q.failed.is_none()
+                && !self.thread.as_ref().is_some_and(std::thread::JoinHandle::is_finished)
+            {
                 let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else { break };
                 q = self.shared.1.wait_timeout(q, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
             }
@@ -922,29 +1085,30 @@ mod driver {
             self.shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
         }
 
-        /// Takes up to `max` records from the front of the queue, with the
-        /// position they start at and the one after them. `None` when none
-        /// is queued. `NeedsRescan` once records were lost.
-        pub(crate) fn take(&self, max: usize) -> Result<Option<Pumped>> {
+        /// Copies up to `max` records from the queue. Keep them until their
+        /// cursor is committed. SQLite or a file lookup can fail while the
+        /// volume no longer has the records.
+        fn peek(&self, max: usize, through: Option<i64>) -> Result<Option<Pumped>> {
             self.check()?;
-            let mut q = self.queue();
-            if q.records.is_empty() {
+            let q = self.queue();
+            if through.is_some_and(|target| q.start > target) {
+                return Err(Error::NeedsRescan(Rescan::JournalWrapped));
+            }
+            if q.records.is_empty() && q.start == q.next {
                 return Ok(None);
             }
-            let n = max.max(1).min(q.records.len());
-            let records: Vec<UsnRecord> = q.records.drain(..n).collect();
+            let end = through.map_or(q.next, |target| q.next.min(target));
+            if end <= q.start {
+                return Ok(None);
+            }
+            let n = q.records.partition_point(|r| r.usn < end).min(max.max(1));
+            let records = q.records.iter().take(n).cloned().collect();
+            let journal_id = q.journal_id;
             let start = q.start;
             // Records follow each other: the position after these is where
             // the next one starts.
-            let next = q.records.front().map_or(q.next, |r| r.usn);
-            q.start = next;
-            // A burst's queue gives its memory back once applied.
-            if q.records.is_empty() && q.records.capacity() > 4 * PUMP_CHUNK {
-                q.records.shrink_to(PUMP_CHUNK);
-            }
-            drop(q);
-            self.shared.1.notify_all();
-            Ok(Some(Pumped { records, start, next }))
+            let next = q.records.get(n).map_or(end, |r| r.usn.min(end));
+            Ok(Some(Pumped { records, journal_id, start, next }))
         }
     }
 
@@ -958,7 +1122,7 @@ mod driver {
             {
                 let mut q = lock_queue();
                 while q.records.len() >= max_records && !q.closed {
-                    q = wake.wait_timeout(q, PUMP_IDLE).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+                    q = wake.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
                 if q.closed {
                     return;
@@ -968,8 +1132,12 @@ mod driver {
             let mut q = lock_queue();
             match read {
                 Ok(t) => {
-                    let idle = t.records.is_empty() && !t.lost;
-                    q.lost |= t.lost;
+                    if t.lost {
+                        q.lost = true;
+                        wake.notify_all();
+                        return;
+                    }
+                    let idle = t.records.is_empty();
                     q.records.extend(t.records);
                     q.next = tail.position().1;
                     // For an owner waiting until it has read far enough.
@@ -1002,20 +1170,31 @@ mod driver {
         buf: &mut [u8],
         ch: &mut Changes,
         keep_going: &impl Fn() -> bool,
+        through: Option<i64>,
         mut after_each: impl FnMut(&mut Store, &mut [u8]) -> Result<()>,
     ) -> Result<()> {
         pump.check()?;
-        let mut budget = pump.waiting();
-        while budget > 0 && keep_going() {
-            let Some(batch) = pump.take(budget.min(PUMP_CHUNK))? else { break };
+        let mut budget = pump.waiting().max(1);
+        while budget > 0 && through.is_none_or(|end| reader.cursor < end) && keep_going() {
+            let Some(batch) = pump.peek(budget.min(PUMP_CHUNK), through)? else { break };
+            if batch.journal_id != reader.journal_id {
+                return Err(Error::NeedsRescan(Rescan::JournalReplaced));
+            }
             if batch.start != reader.cursor {
                 // Not where this tree is: what lies between would be missed.
                 return Err(Error::NeedsRescan(Rescan::JournalWrapped));
             }
             budget = budget.saturating_sub(batch.records.len());
+            let empty = batch.records.is_empty();
             reader.apply_batch(store, volume, tree, buf, ch, &batch.records, batch.next)?;
+            // The live feed may have already moved past this batch. In
+            // that case leave its newer records untouched.
+            pump.align((batch.journal_id, batch.next));
             ch.dirty.clear();
             after_each(store, buf)?;
+            if empty {
+                break;
+            }
         }
         Ok(())
     }
@@ -1052,13 +1231,12 @@ mod driver {
             let bookmark = root.journal.ok_or(Error::NeedsRescan(Rescan::NoJournal))?;
             // The folder may have been renamed since (it's tracked by ID), but
             // its volume is found through the stored path.
-            let volume =
-                Volume::open_containing(Path::new(&root.path)).map_err(|_| Error::NeedsRescan(Rescan::RootGone))?;
-            let same = volume
+            let volume = Volume::open_containing(Path::new(&root.path)).map_err(root_lookup_error)?;
+            let (serial, id) = volume
                 .open_dir_by_id(FileId(root.root_file_id))
                 .and_then(|h| win::file_id(&h))
-                .is_ok_and(|(serial, id)| serial == root.volume_serial && id.0 == root.root_file_id);
-            if !same {
+                .map_err(root_lookup_error)?;
+            if serial != root.volume_serial || id.0 != root.root_file_id {
                 return Err(Error::NeedsRescan(Rescan::RootGone));
             }
             Ok(Self {
@@ -1089,13 +1267,59 @@ mod driver {
         /// a compaction, whose records the journal may no longer hold. Then
         /// lists the folders that entered the tree.
         pub fn catch_up_pumped(&mut self, pump: &JournalPump, keep_going: impl Fn() -> bool) -> Result<Changes> {
-            let mut ch = Changes::default();
             self.drain_queue(&keep_going)?;
             // Up to the journal's end as it is now, as `catch_up` reads:
             // the pump reads on its own time, and may not have yet.
             let end = self.volume.query_journal()?.next_usn;
             pump.read_up_to(end, PUMP_CATCH_UP);
-            let tree = Tree { root_id: self.root.root_file_id, rules: &self.cfg.rules, scanning: false };
+            self.apply_queued(pump, end, &keep_going)
+        }
+
+        /// Replays the live backlog through a fixed position. If the watcher
+        /// fell behind or evicted records, the journal itself may still have
+        /// the gap. Only an actual gap there requires rebuilding the tree.
+        pub fn catch_up_live(&mut self, pump: &JournalPump) -> Result<()> {
+            if pump.align(self.position()) {
+                match self.finish_recovery(pump) {
+                    Ok(()) => return Ok(()),
+                    Err(Error::NeedsRescan(Rescan::JournalWrapped | Rescan::JournalReplaced) | Error::Thread(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            let previous_feed = pump.queue().journal_id;
+            self.catch_up_while(|| true)?;
+            pump.acknowledge_direct(self.position(), previous_feed);
+            Ok(())
+        }
+
+        /// Covers a fixed end position before the sync engine can use the
+        /// recovered tree. Drain a full queue before waiting for the reader.
+        pub fn finish_recovery(&mut self, pump: &JournalPump) -> Result<()> {
+            let journal = self.volume.query_journal()?;
+            if journal.journal_id != self.reader.journal_id || self.reader.cursor > journal.next_usn {
+                return Err(Error::NeedsRescan(Rescan::JournalReplaced));
+            }
+            self.drain_queue(&|| true)?;
+            while self.reader.cursor < journal.next_usn {
+                let before = self.reader.cursor;
+                self.apply_queued(pump, journal.next_usn, &|| true)?;
+                if self.reader.cursor == before {
+                    pump.read_up_to(journal.next_usn, PUMP_CATCH_UP);
+                    self.apply_queued(pump, journal.next_usn, &|| true)?;
+                    if self.reader.cursor == before {
+                        return Err(Error::Thread(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "the change journal's reader did not catch up",
+                        )));
+                    }
+                }
+            }
+            pump.check()
+        }
+
+        fn apply_queued(&mut self, pump: &JournalPump, end: i64, keep_going: &impl Fn() -> bool) -> Result<Changes> {
+            let mut ch = Changes::default();
+            let tree = Tree::new(self.root.root_file_id, &self.cfg, false);
             let (volume, cfg, progress) = (&self.volume, &self.cfg, &self.progress);
             apply_pumped(
                 pump,
@@ -1105,7 +1329,8 @@ mod driver {
                 tree,
                 &mut self.buf,
                 &mut ch,
-                &keep_going,
+                keep_going,
+                Some(end),
                 |store, buf| {
                     // Folders that entered the tree, listed as a catch-up does.
                     while keep_going() && list_queued(store, volume, cfg, buf, progress)? > 0 {}
@@ -1124,7 +1349,7 @@ mod driver {
             let target = self.reader.end(&self.volume)?;
             while self.reader.cursor < target && keep_going() {
                 let by_id = self.volume.opened_by_id();
-                let tree = Tree { root_id: self.root.root_file_id, rules: &self.cfg.rules, scanning: false };
+                let tree = Tree::new(self.root.root_file_id, &self.cfg, false);
                 if !self.reader.apply_next(&mut self.store, &self.volume, tree, &mut self.buf, &mut ch)? {
                     break;
                 }
@@ -1165,6 +1390,10 @@ mod driver {
         }
     }
 
+    fn root_lookup_error(error: win::Error) -> Error {
+        if error.is_busy() { Error::Busy } else { Error::NeedsRescan(Rescan::RootGone) }
+    }
+
     /// Reads a volume's change journal record by record from a position
     /// on, for the agent's journal watcher. It never skips ahead by choice.
     /// When the journal wrapped past its position anyway (the disk wrote
@@ -1184,6 +1413,11 @@ mod driver {
     /// One read of a [`JournalTail`].
     #[derive(Debug, Default)]
     pub struct Tailed {
+        /// Journal ID and the position this batch was actually read from,
+        /// including when the reader had to resume at the oldest record.
+        pub start: (u64, i64),
+        /// Position immediately after the batch, in the same journal.
+        pub end: i64,
         pub records: Vec<UsnRecord>,
         /// Records were lost before these (the journal wrapped past the
         /// position, or was replaced).
@@ -1196,7 +1430,19 @@ mod driver {
         /// record kept if the journal no longer reaches back that far or
         /// was replaced since. Without `from`, at its end.
         pub fn open(path: &Path, from: Option<(u64, i64)>) -> win::Result<Self> {
+            Self::on_volume(Volume::open_containing(path)?, from)
+        }
+
+        /// Binds a watcher reopening by mount path to the verified volume.
+        pub fn open_on_volume(path: &Path, from: Option<(u64, i64)>, serial: u64) -> Result<Self> {
             let volume = Volume::open_containing(path)?;
+            if volume.serial()? != serial {
+                return Err(Error::NeedsRescan(Rescan::RootGone));
+            }
+            Ok(Self::on_volume(volume, from)?)
+        }
+
+        fn on_volume(volume: Volume, from: Option<(u64, i64)>) -> win::Result<Self> {
             let j = volume.query_journal()?;
             let cursor = match from {
                 Some((id, usn)) if id == j.journal_id => usn.clamp(oldest(&j), j.next_usn),
@@ -1224,7 +1470,7 @@ mod driver {
             // fails, but one from position 0 reads from the start silently.
             let j = self.volume.query_journal()?;
             let mut lost = false;
-            if j.journal_id != self.journal_id || self.cursor < oldest(&j) {
+            if j.journal_id != self.journal_id || self.cursor < oldest(&j) || self.cursor > j.next_usn {
                 (self.journal_id, self.cursor, lost) = (j.journal_id, oldest(&j), true);
             }
             let mut retried = false;
@@ -1241,15 +1487,18 @@ mod driver {
                     // second failure, is the caller's.
                     Err(e) => {
                         let j = self.volume.query_journal()?;
-                        if retried || (j.journal_id == self.journal_id && self.cursor >= oldest(&j)) {
+                        if retried
+                            || (j.journal_id == self.journal_id && (oldest(&j)..=j.next_usn).contains(&self.cursor))
+                        {
                             return Err(e);
                         }
                         (self.journal_id, self.cursor, lost, retried) = (j.journal_id, oldest(&j), true, true);
                     }
                 }
             };
+            let start = self.position();
             self.cursor = self.cursor.max(next);
-            Ok(Tailed { records, lost })
+            Ok(Tailed { records, lost, start, end: self.cursor })
         }
     }
 
@@ -1281,6 +1530,7 @@ mod driver {
                 Ok(None) => {}
                 // The folder itself went: so did the item, from there.
                 Err(e) if e.is_not_found() => return Stat::Gone,
+                Err(e) if e.is_busy() => return Stat::Busy,
                 Err(e) => {
                     tracing::debug!(error = %e, "a changed item's folder could not be read");
                     return Stat::Unreadable;
@@ -1298,6 +1548,7 @@ mod driver {
         match volume.stat_in(l.id, l.parent) {
             Ok(Some(e)) => as_listed(volume, l.parent, e),
             Ok(None) => Stat::Gone,
+            Err(e) if e.is_busy() => Stat::Busy,
             Err(e) => {
                 tracing::debug!(error = %e, "changed item could not be read");
                 Stat::Unreadable
@@ -1319,17 +1570,23 @@ mod driver {
         if l.list_upto == 0 {
             return None;
         }
-        let listed = listings.entry(l.parent.0).or_insert_with(|| {
-            let mut out = Vec::new();
-            match volume.open_dir_by_id(l.parent).and_then(|h| win::list_dir_upto(&h, buf, &mut out, l.list_upto)) {
-                Ok(true) => Some(out),
-                Ok(false) => None,
-                Err(e) => {
-                    tracing::debug!(error = %e, "a changed item's folder could not be listed");
-                    None
-                }
+        let listed = match listings.entry(l.parent.0) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let mut out = Vec::new();
+                let read =
+                    volume.open_dir_by_id(l.parent).and_then(|h| win::list_dir_upto(&h, buf, &mut out, l.list_upto));
+                entry.insert(match read {
+                    Ok(true) => Some(out),
+                    Ok(false) => None,
+                    Err(e) if e.is_busy() => return Some(Stat::Busy),
+                    Err(e) => {
+                        tracing::debug!(error = %e, "a changed item's folder could not be listed");
+                        None
+                    }
+                })
             }
-        });
+        };
         let entries = listed.as_ref()?;
         Some(entries.iter().find(|e| e.file_id == l.id).map_or(Stat::Gone, |e| Stat::Found(e.clone())))
     }
@@ -1351,6 +1608,7 @@ mod driver {
         match volume.listed_in(parent, &e.name, e.file_id) {
             Ok(Some(l)) => Stat::Found(DirEntry { attributes: l.attributes, reparse_tag: l.reparse_tag, ..e }),
             Ok(None) => Stat::Unreadable,
+            Err(e) if e.is_busy() => Stat::Busy,
             Err(err) => {
                 tracing::debug!(error = %err, "a cloud folder's listing entry could not be read");
                 Stat::Unreadable
@@ -1364,6 +1622,60 @@ mod driver {
         #![allow(clippy::unwrap_used)]
         use super::*;
         use oneup_ntfs::record::reason;
+
+        #[test]
+        fn the_live_backlog_bounds_the_queue_and_rejects_gaps_and_old_journals() {
+            let (pump, feed) = JournalPump::live(2);
+            assert!(!pump.needs_replay());
+            let record = |usn| UsnRecord {
+                major_version: 2,
+                file_id: FileId(1),
+                parent_id: FileId(2),
+                usn,
+                timestamp: 0,
+                reason: reason::FILE_CREATE,
+                source_info: 0,
+                attributes: 0,
+                name: None,
+                name_lossy: false,
+            };
+            feed.publish(&Tailed {
+                start: (7, 10),
+                end: 40,
+                records: vec![record(10), record(20), record(30)],
+                lost: false,
+            });
+            assert_eq!(pump.waiting(), 2);
+            assert!(pump.needs_replay());
+            assert!(!pump.align((7, 10)), "the earliest record was evicted");
+            assert!(pump.align((7, 30)), "recovery can advance the committed position");
+            let batch = pump.peek(1, None).unwrap().unwrap();
+            assert_eq!((batch.journal_id, batch.start, batch.next), (7, 30, 40));
+            assert_eq!(batch.records, [record(30)]);
+            assert!(pump.align((7, 30)), "a failed commit can retry from its original position");
+            assert_eq!(pump.peek(1, None).unwrap().unwrap().records, [record(30)]);
+            assert!(pump.peek(1, Some(30)).unwrap().is_none(), "records at the fixed end wait");
+
+            feed.publish(&Tailed { start: (8, 10), end: 20, records: vec![record(10)], lost: true });
+            assert!(!pump.align((7, 40)), "an in-flight commit cannot discard the replacement journal");
+            assert!(!pump.align((8, 9)), "the missing records cannot be replayed");
+            assert!(pump.align((8, 10)));
+            assert_eq!(pump.peek(2, None).unwrap().unwrap().records, [record(10)], "keep the first valid batch");
+            assert!(pump.align((8, 20)));
+            assert!(pump.peek(2, None).unwrap().is_none(), "a committed batch can be discarded");
+            assert!(!pump.needs_replay());
+            feed.publish(&Tailed { start: (8, 20), end: 30, records: vec![record(20)], lost: false });
+            let batch = pump.peek(2, None).unwrap().unwrap();
+            assert_eq!((batch.journal_id, batch.start, batch.next), (8, 20, 30));
+            assert!(pump.needs_replay(), "prioritize reads while there's still room");
+            pump.acknowledge_direct((8, 50), 8);
+            assert!(!pump.needs_replay(), "direct replay committed beyond the delayed feed");
+            feed.publish(&Tailed { start: (8, 30), end: 40, records: vec![record(30)], lost: false });
+            assert!(!pump.needs_replay(), "the delayed feed cannot refill the queue with applied records");
+            feed.publish(&Tailed { start: (8, 40), end: 60, records: vec![record(40), record(50)], lost: false });
+            let batch = pump.peek(2, None).unwrap().unwrap();
+            assert_eq!((batch.start, batch.next, batch.records), (50, 60, vec![record(50)]));
+        }
 
         fn temp(name: &str) -> std::path::PathBuf {
             let dir = std::env::temp_dir().join(format!("oneup-tail-{name}-{}", std::process::id()));
@@ -1629,6 +1941,33 @@ mod tests {
         assert!(s.read(|o| o.local_only_hash_get(4, 0, 5)).unwrap().is_some(), "only its attributes");
     }
 
+    #[test]
+    fn a_data_write_with_the_same_stamp_invalidates_a_pending_upload_recheck() {
+        let mut s = tree();
+        s.write(|o| {
+            let b = o.synced_get(1)?.unwrap();
+            o.synced_put(&Base { local_mtime: oneup_sync::STAMP_UNKNOWN, ..b })?;
+            o.local_hash_put(4, 0, 5, &[1; 20])
+        })
+        .unwrap();
+        apply(&mut s, &[rec(4, ROOT_ID, reason::DATA_OVERWRITE)], &[entry(4, "b.txt", 0, 0)]);
+        assert_eq!(s.read(|o| o.local_hash_get(4, 0, 5)).unwrap(), None);
+    }
+
+    #[test]
+    fn rebuilding_after_a_gap_invalidates_a_pending_upload_recheck() {
+        let mut s = rescanned(&[]);
+        s.write(|o| {
+            let b = o.synced_get(1)?.unwrap();
+            o.synced_put(&Base { local_mtime: oneup_sync::STAMP_UNKNOWN, ..b })?;
+            o.local_hash_put(4, 0, 5, &[1; 20])?;
+            let root = o.local_root()?.unwrap();
+            o.local_begin(&root, &row(ROOT_ID, 0, "", LocalKind::Root))
+        })
+        .unwrap();
+        assert_eq!(s.read(|o| o.local_hash_get(4, 0, 5)).unwrap(), None);
+    }
+
     /// "Free up space" or "Always keep on this device" on the synced
     /// folder itself reaches its row; its other attributes and the rest
     /// of the tree stay as they were.
@@ -1880,7 +2219,7 @@ mod tests {
         s.write(|o| queued.iter().try_for_each(|&id| o.local_enqueue(id, 1))).unwrap();
         let mut ch = Changes::default();
         let mut stat = |l: &Lookup| live.iter().find(|e| e.file_id == l.id).cloned().map_or(Stat::Gone, Stat::Found);
-        let tree = Tree { root_id: ROOT_ID, rules: &ExcludeSet::dev(), scanning: true };
+        let tree = Tree { root_id: ROOT_ID, rules: &ExcludeSet::dev(), scanning: true, check_plaintext_writes: true };
         s.try_write(|o| super::apply(o, tree, records, &mut stat, &mut ch)).unwrap();
         assert!(s.read(|o| o.check_invariants()).unwrap().is_empty());
         ch
@@ -1924,6 +2263,16 @@ mod tests {
         let r = s.try_write(|o| apply_records(o, ROOT_ID, &ExcludeSet::dev(), &records, &mut |_| Stat::Gone, &mut ch));
         assert!(matches!(r, Err(Error::NeedsRescan(Rescan::RootGone))));
         assert!(s.read(|o| o.local_get(4)).unwrap().is_some(), "the batch was rolled back");
+    }
+
+    #[test]
+    fn a_busy_item_rolls_back_its_journal_batch() {
+        let mut s = tree();
+        let mut ch = Changes::default();
+        let records = [rec(4, ROOT_ID, reason::FILE_DELETE), rec(10, ROOT_ID, reason::FILE_CREATE)];
+        let r = s.try_write(|o| apply_records(o, ROOT_ID, &ExcludeSet::dev(), &records, &mut |_| Stat::Busy, &mut ch));
+        assert!(matches!(r, Err(Error::Busy)));
+        assert!(s.read(|o| o.local_get(4)).unwrap().is_some(), "the previous record rolled back too");
     }
 
     const JOURNAL: u64 = 7;
@@ -2012,6 +2361,31 @@ mod tests {
         assert_eq!(note_seen_deletes(&mut s, &log).unwrap(), 1);
         assert_eq!(seen(&s, 4), Seen::Deleted);
         assert!(log.is_empty(), "acted on");
+    }
+
+    #[test]
+    fn recovery_keeps_the_watchers_deletes_beyond_its_cursor() {
+        let mut store = rescanned(&[4]);
+        let log = SeenDeletes::new();
+        log.saw(JOURNAL, 1100, 4);
+        assert_eq!(note_seen_deletes(&mut store, &log).unwrap(), 0);
+        assert_eq!(seen(&store, 4), Seen::Missing);
+        assert_eq!(log.ids(JOURNAL), [4]);
+        store.write(|o| o.local_set_journal_cursor(1200)).unwrap();
+        assert_eq!(note_seen_deletes(&mut store, &log).unwrap(), 1);
+        assert_eq!(seen(&store, 4), Seen::Deleted);
+    }
+
+    #[test]
+    fn recent_deletes_are_recovered_before_the_lookup_worker_finishes() {
+        let mut store = rescanned(&[4]);
+        let log = SeenDeletes::new();
+        let records = [rec(4, ROOT_ID, reason::FILE_DELETE), rec(40, ROOT_ID, reason::FILE_DELETE)];
+        log.capture(JOURNAL, &records);
+        assert!(log.ids(JOURNAL).is_empty(), "the worker has not checked any IDs");
+        assert_eq!(note_seen_deletes(&mut store, &log).unwrap(), 1);
+        assert_eq!(seen(&store, 4), Seen::Deleted);
+        assert!(log.is_empty());
     }
 
     #[test]

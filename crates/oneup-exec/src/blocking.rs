@@ -173,6 +173,10 @@ impl<R: Read> Read for OffTask<R> {
 }
 
 impl<R: Read + Send + 'static> Source for OffTask<R> {
+    fn release(&mut self) {
+        self.src.take();
+    }
+
     /// A local file read as it is.
     fn resumable(&self) -> bool {
         true

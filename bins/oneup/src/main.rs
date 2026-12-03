@@ -3536,7 +3536,9 @@ async fn observe(cli: &Cli, profile: MemoryProfile) -> Result<()> {
     let started = Instant::now();
     // Blocking file-system and SQLite work: keep it off the async runtime.
     let ch = tokio::task::spawn_blocking(move || -> Result<_> {
-        let mut obs = oneup_local::observe::Observer::open(store, oneup_local::Config::new(preset.rules()))?;
+        let check_plaintext_writes = oneup_app::sync::observe_plaintext_placeholders(&store)?;
+        let cfg = oneup_local::Config { check_plaintext_writes, ..oneup_local::Config::new(preset.rules()) };
+        let mut obs = oneup_local::observe::Observer::open(store, cfg)?;
         Ok(obs.catch_up()?)
     })
     .await
