@@ -17,8 +17,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build CLI
-        run: cargo build --locked --release -p oneup --bin oneup
+      - name: Build CLI and sync agent
+        run: cargo build --locked --release -p oneup --bin oneup --bin oneupd
 
       - name: Test the community runner offline
         run: >-
@@ -30,8 +30,9 @@ jobs:
         run: |
           $bundle = Join-Path $env:RUNNER_TEMP 'oneupdrive-microsoft365-community'
           New-Item -ItemType Directory -Path $bundle | Out-Null
-          Copy-Item -LiteralPath 'target/release/oneup.exe', 'packaging/powershell/microsoft365-community.ps1', 'packaging/powershell/microsoft365-community-report.schema.json', 'LICENSE', 'THIRD-PARTY-NOTICES.txt' -Destination $bundle
+          Copy-Item -LiteralPath 'target/release/oneup.exe', 'target/release/oneupd.exe', 'packaging/powershell/microsoft365-community.ps1', 'packaging/powershell/microsoft365-community-product.ps1', 'packaging/powershell/microsoft365-community-report.schema.json', 'LICENSE', 'THIRD-PARTY-NOTICES.txt' -Destination $bundle
           Copy-Item -LiteralPath 'docs/user-guide/microsoft365-community-testing.md' -Destination (Join-Path $bundle 'README.md')
+          Copy-Item -LiteralPath 'docs/user-guide/work-school-sync.md' -Destination (Join-Path $bundle 'SETUP.md')
           Set-Content -LiteralPath (Join-Path $bundle 'BUILD-COMMIT.txt') -Value $env:GITHUB_SHA -Encoding ascii
 
       - name: Check the bundled launch command
@@ -44,7 +45,7 @@ jobs:
             powershell -NoProfile -ExecutionPolicy Bypass -File .\microsoft365-community.ps1 -NoPrompt -ReportPath $reportPath
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
-            if ($report.schema_version -ne 1 -or $report.summary.pass -ne 4 -or $report.summary.fail -ne 0 -or $report.build_commit -ne $env:GITHUB_SHA) {
+            if ($report.schema_version -ne 2 -or $report.summary.pass -ne 7 -or $report.summary.fail -ne 0 -or $report.build_commit -ne $env:GITHUB_SHA) {
               throw 'The bundled runner failed its offline checks.'
             }
           } finally {

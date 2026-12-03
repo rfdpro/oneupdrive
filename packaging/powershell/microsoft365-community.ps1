@@ -13,6 +13,9 @@ param(
     [string] $BusinessDriveId,
     [string] $LibraryDriveId,
     [string] $PolicyDeniedFileName,
+    [string] $LabFolderName,
+    [switch] $WriteChecks,
+    [switch] $ManualMatrix,
     [ValidateSet('Unspecified', 'Work', 'School', 'Guest')]
     [string] $AccountKind = 'Unspecified',
     [ValidateRange(1, 300)]
@@ -28,18 +31,23 @@ $AccountKind = @{ unspecified = 'Unspecified'; work = 'Work'; school = 'School';
 $runId = [Guid]::NewGuid().ToString('N')
 $results = [ordered]@{}
 $profiles = [ordered]@{}
+$writeProfiles = [ordered]@{}
 $checks = @('cli_available', 'cli_org_check', 'cli_data_dir_guard', 'cli_profile_guard',
+    'cli_work_setup', 'cli_sync_pilot', 'cli_sync_agent',
     'drive_discovery', 'site_search', 'library_discovery', 'sites_credentials_cleanup', 'sites_credentials_forgotten')
 $driveChecks = @('folder', 'folder_scope', 'delta', 'inventory', 'resume', 'verify_file', 'policy_download_denial', 'office',
     'profile_binding', 'credentials_cleanup', 'credentials_forgotten')
 foreach ($target in @('business', 'sharepoint')) {
     $checks += @($driveChecks | ForEach-Object { "${target}_$_" })
 }
-$pendingProduct = @('claims_recovery', 'sharepoint_shortcut_sync', 'business_two_way_sync', 'sharepoint_two_way_sync',
-    'files_on_demand', 'office_auto_save_coauthoring', 'rds_multi_user_sync', 'signed_install_upgrade')
+$productChecks = @('lab_folder_lookup', 'lab_folder', 'write_sign_in', 'write_contract', 'replacement_race', 'delta_contract',
+    'pilot_setup', 'two_way_sync', 'move_out', 'move_out_reconcile', 'move_out_hold', 'pilot_cleanup', 'write_credentials_cleanup',
+    'product_empty_guard', 'product_sign_in', 'product_pair', 'product_binding', 'product_agent_start', 'product_agent_stop',
+    'product_sign_out', 'product_credentials_forgotten')
+. (Join-Path $PSScriptRoot 'microsoft365-community-product.ps1')
 
-function Add-Result($Id, $Status, $Reason, [long] $Duration = 0, $Metrics = $null) {
-    $row = [ordered]@{ id = $Id; status = $Status; reason = $Reason; duration_ms = $Duration }
+function Add-Result($Id, $Status, $Reason, [long] $Duration = 0, $Metrics = $null, $Evidence = 'automated') {
+    $row = [ordered]@{ id = $Id; status = $Status; reason = $Reason; duration_ms = $Duration; evidence = $Evidence }
     if ($null -ne $Metrics) { $row.metrics = $Metrics }
     $results[$Id] = $row
     Write-Host "$Id $Status ($Reason)"
@@ -58,10 +66,15 @@ function Get-RefusalReason([string] $Text) {
         'change position expired' { return 'bookmark_expired' }
         'belongs to a different binding|profile does not match the tenant, user, app or scope' { return 'profile_binding' }
         'no saved sign-in|sign-in was not completed|Sign in again' { return 'sign_in' }
+        'profile has not been initialized|qualification profile lock' { return 'sign_in' }
+        'choose an empty lab folder or drive' { return 'lab_folder_not_empty' }
+        'could not be verified empty after cleanup|cleaning up' { return 'cleanup_unverified' }
+        'outside the selected folder|outside fixture|fixture.s parent|different file hash' { return 'scope_or_delta_mismatch' }
+        'lab change feed exceeded the page limit' { return 'page_limit' }
+        'upload committed before its final fragment|changed the competing edit|replacement changed the item ID|recovered bytes differ' { return 'replacement_safety_mismatch' }
         'access to the organizational (drive|file) was denied' { return 'http_403' }
         'returned HTTP (401|403|404|408|410|429|500|502|503|504)\b' { return "http_$($Matches[1])" }
         'choose a Word, Excel or PowerPoint file' { return 'office_type' }
-        'outside the selected folder' { return 'outside_folder' }
         'file changed' { return 'file_changed' }
         'did not match the saved file version' { return 'content_mismatch' }
         '64 MiB' { return 'file_size_limit' }
@@ -72,9 +85,9 @@ function Get-RefusalReason([string] $Text) {
     }
 }
 
-function Invoke-OneUp([string[]] $Command) {
+function Invoke-OneUp([string[]] $Command, [string] $Exe = $CliPath) {
     $start = New-Object System.Diagnostics.ProcessStartInfo
-    $start.FileName = $CliPath
+    $start.FileName = $Exe
     $start.Arguments = ($Command | ForEach-Object { Format-WindowsArgument $_ }) -join ' '
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
@@ -102,9 +115,9 @@ function Invoke-OneUp([string[]] $Command) {
     }
 }
 
-function Invoke-Probe($Id, [string[]] $Command, [scriptblock] $Validate, [string] $ExpectedRefusal) {
+function Invoke-Probe($Id, [string[]] $Command, [scriptblock] $Validate, [string] $ExpectedRefusal, [string] $Exe = $CliPath) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
-    $response = Invoke-OneUp $Command
+    $response = Invoke-OneUp $Command $Exe
     if ($response.reason) {
         Add-Result $Id 'fail' $response.reason $clock.ElapsedMilliseconds
         return
@@ -293,7 +306,7 @@ function Save-Report($Stream) {
         remote_desktop = [bool] ($env:SESSIONNAME -match '^RDP-')
     }
     $report = [ordered]@{
-        schema_version = 1; run_id = $runId; build_commit = $commit; account_kind = $AccountKind
+        schema_version = 2; run_id = $runId; build_commit = $commit; account_kind = $AccountKind
         environment = $environment; summary = $summary; results = @($results.Values)
     }
     $json = ConvertTo-Json -InputObject $report -Depth 6
@@ -324,6 +337,26 @@ try {
         $null = Invoke-Probe 'cli_data_dir_guard' @('org-check', '--tenant', $testTenant, 'inventory', 'fixture-drive', '--data-dir', $testDir) -ExpectedRefusal 'org-check does not use a data folder'
         if (Test-Path -LiteralPath $testDir) { Add-Result 'cli_data_dir_guard' 'fail' 'unexpected_directory' }
         $null = Invoke-Probe 'cli_profile_guard' @('org-check', '--tenant', $testTenant, 'verify-file', 'fixture-drive', 'fixture-item') -ExpectedRefusal 'verify-file requires --profile and --user'
+        Invoke-Probe 'cli_work_setup' @('organization', '--help') {
+            param($text)
+            if ($text -notmatch '\bdrives\b' -or $text -notmatch '\blibraries\b' -or $text -notmatch '\bfolders\b') { throw 'missing work setup' }
+            @{ status = 'pass'; reason = 'completed' }
+        }
+        Invoke-Probe 'cli_sync_pilot' @('org-pilot', '--help') {
+            param($text)
+            if ($text -notmatch '\bmove-out\b' -or $text -notmatch '\bcleanup\b') { throw 'missing pilot commands' }
+            @{ status = 'pass'; reason = 'completed' }
+        }
+        $agentPath = Join-Path (Split-Path -Parent $CliPath) 'oneupd.exe'
+        if (Test-Path -LiteralPath $agentPath -PathType Leaf) {
+            Invoke-Probe 'cli_sync_agent' @('--help') {
+                param($text)
+                if ($text -notmatch '--data-dir') { throw 'missing sync agent' }
+                @{ status = 'pass'; reason = 'completed' }
+            } -Exe $agentPath
+        } else {
+            Add-Result 'cli_sync_agent' 'skipped' 'agent_binary_missing'
+        }
     }
     if ($results['cli_org_check'].status -eq 'pass') {
         if (!$NoPrompt -and !$ClientId -and !$TenantId -and !$UserId -and (Read-Host 'Run live checks with a dedicated test account? [y/N]') -eq 'y') {
@@ -338,6 +371,10 @@ try {
             $SiteUrl = Read-Host 'Test SharePoint site URL (Enter to skip)'
             if ($SiteUrl) { $LibraryName = Read-Host 'Test library name (Enter if the site has only one library)' }
             $FileName = Read-Host 'Test filename (Enter to select one automatically)'
+            if (!$WriteChecks -and (Read-Host 'Run write and sync checks in dedicated empty test folders? [y/N]') -eq 'y') {
+                $WriteChecks = $true
+            }
+            if ($WriteChecks -and !$LabFolderName) { $LabFolderName = Read-Host 'Exact name of the empty lab folder at the root of each target' }
         }
         if (!$ClientId -and !$TenantId -and !$UserId) {
             $fallback = 'no_lab_credentials'
@@ -350,7 +387,7 @@ try {
             $drive = @(Invoke-Probe 'drive_discovery' ($common + @('drive')) { param($text) List-Result $text })
             $business = @($drive | Where-Object { $_.type -eq 'business' })
             if (!$BusinessDriveId -and $business.Count -eq 1) { $BusinessDriveId = $business[0].id }
-            Invoke-Drive 'business' $BusinessDriveId 'no_unique_business_drive'
+            Invoke-Target 'business' $BusinessDriveId 'no_unique_business_drive'
 
             $siteProfile = $null
             if ($SiteQuery -or $SiteUrl) { $siteProfile = New-Profile 'sites' }
@@ -375,9 +412,10 @@ try {
                     if (!$LibraryDriveId -and $matching.Count -eq 1) { $LibraryDriveId = $matching[0].id }
                 }
             }
-            Invoke-Drive 'sharepoint' $LibraryDriveId 'no_unique_test_library'
+            Invoke-Target 'sharepoint' $LibraryDriveId 'no_unique_test_library'
         }
     }
+    if ($ManualMatrix -and !$NoPrompt) { Read-ManualMatrix }
 } catch {
     Add-Result 'runner' 'fail' 'runner_error'
 } finally {
@@ -397,7 +435,18 @@ try {
         foreach ($check in $checks) {
             if (!$results.Contains($check)) { Add-Result $check $fallbackStatus $fallback }
         }
-        foreach ($check in $pendingProduct) { Add-Result $check 'unsupported' 'outside_qualification_build' }
+        foreach ($target in @('business', 'sharepoint')) {
+            foreach ($check in $productChecks) {
+                if (!$results.Contains("${target}_$check")) {
+                    $status = if ($WriteChecks) { 'blocked' } else { 'skipped' }
+                    $reason = if (!$WriteChecks) { 'write_checks_not_selected' } elseif (!$LabFolderName) { 'no_lab_folder' } else { 'prerequisite_failed' }
+                    Add-Result "${target}_$check" $status $reason
+                }
+            }
+        }
+        foreach ($case in $manualCases.Keys) {
+            if (!$results.Contains($case)) { Add-Result $case 'skipped' 'manual_check_not_recorded' 0 $null 'tester_observed' }
+        }
         Save-Report $stream
     } finally {
         $stream.Dispose()

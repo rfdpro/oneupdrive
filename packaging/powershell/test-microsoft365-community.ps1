@@ -19,7 +19,8 @@ $privacyMarkers = @(
     'fixture-private-stderr', 'fixture-private-token', 'fixture-malformed-line',
     'fixture-business-drive-id', 'fixture-library-id', 'fixture-site-id',
     'fixture-business-file-id', 'fixture-library-file-id', 'fixture-decoy-file-id', 'fixture-folder-id', 'Fixture folder',
-    'Fixture Business Name', 'Fixture Library Name', 'Fixture Site Name', 'Fixture decoy.txt'
+    'Fixture Business Name', 'Fixture Library Name', 'Fixture Site Name', 'Fixture decoy.txt', 'Fixture empty lab',
+    'fixture-empty-folder-id', 'oneup-org-pilot-', 'oneup-community-product-'
 )
 $statuses = 'pass', 'fail', 'skipped', 'blocked', 'unsupported'
 $guardIds = 'cli_available', 'cli_org_check', 'cli_data_dir_guard'
@@ -60,7 +61,7 @@ function Invoke-Runner([string]$Case, [string]$Exe, [string[]]$Arguments = @()) 
     foreach ($field in 'schema_version', 'build_commit', 'account_kind', 'environment', 'results', 'summary') {
         Assert ($null -ne $report.PSObject.Properties[$field]) "The '$Case' report is missing '$field'."
     }
-    Assert ($report.schema_version -eq 1) "The '$Case' report has the wrong schema version."
+    Assert ($report.schema_version -eq 2) "The '$Case' report has the wrong schema version."
     Assert ($report.results -is [array]) "The '$Case' results must be an array."
 
     $rows = @{}
@@ -70,6 +71,7 @@ function Invoke-Runner([string]$Case, [string]$Exe, [string[]]$Arguments = @()) 
         Assert ($row.id -cmatch '^[a-z][a-z0-9_]*$') "The '$Case' report has an invalid result ID."
         Assert (-not $rows.ContainsKey($row.id)) "Duplicate result '$($row.id)' in '$Case'."
         Assert ($row.status -cin $statuses) "Invalid status for '$($row.id)' in '$Case'."
+        Assert ($row.evidence -cin @('automated', 'tester_observed')) "Invalid evidence for '$($row.id)' in '$Case'."
         Assert ($row.reason -cmatch '^[a-z][a-z0-9_-]*$') "Invalid reason for '$($row.id)' in '$Case'."
         Assert (($row.duration_ms -is [ValueType]) -and $row.duration_ms -ge 0) `
             "Invalid duration for '$($row.id)' in '$Case'."
@@ -92,8 +94,10 @@ $tracePath = Join-Path $fixtureDir 'calls.txt'
 $fakeCli = Join-Path $fixtureDir 'fake oneup.exe'
 $previousCase = $env:ONEUP_COMMUNITY_TEST_CASE
 $previousTrace = $env:ONEUP_COMMUNITY_TEST_TRACE
+$previousTemp = $env:TEMP
 
 New-Item -ItemType Directory -Path $fixtureDir | Out-Null
+$env:TEMP = $fixtureDir
 try {
     # JSON lines match oneup's org-check output. Unknown fields carry canaries
     # to catch accidental copying of stdout into the shareable report.
@@ -141,6 +145,8 @@ internal static class FakeOneUp
         {
             Console.WriteLine("Usage: oneup org-check --tenant <TENANT> <COMMAND>");
             Console.WriteLine("Commands: drive sites libraries folder delta inventory verify-file office");
+            Console.WriteLine("Commands: drives libraries folders move-out cleanup");
+            Console.WriteLine("--data-dir <folder>");
             return 0;
         }
         if (Array.IndexOf(args, "--version") >= 0)
@@ -149,12 +155,12 @@ internal static class FakeOneUp
             return 0;
         }
         if (orgCheck < 0)
-            return Reject("unexpected command");
+            return Product(args, scenario);
         if (Array.IndexOf(args, "--data-dir") >= 0)
             return Reject("org-check does not use a data folder");
 
         string command = Array.Find(args, arg => Array.IndexOf(new[] {
-            "drive", "sites", "libraries", "folder", "delta", "inventory", "verify-file", "office"
+            "drive", "sites", "libraries", "folder", "delta", "inventory", "verify-file", "office", "write-check"
         }, arg) >= 0);
         string drive = FirstPositional(args, command);
         string item = ValueAfter(args, drive);
@@ -205,8 +211,12 @@ internal static class FakeOneUp
                 string folder = ValueAfter(args, "--folder-id");
                 if (folder == "fixture-folder-id")
                     Console.WriteLine(@"{""items"":[{""id"":""" + selected + @""",""name"":""Fixture selected & report.docx"",""folder"":false}],""more"":false}");
+                else if (folder == "fixture-empty-folder-id")
+                    Console.WriteLine(scenario == "write-nonempty" && drive == Business
+                        ? @"{""items"":[{""id"":""fixture-decoy-file-id"",""folder"":false}],""more"":false}"
+                        : @"{""items"":[],""more"":false}");
                 else if (folder.Length == 0)
-                    Console.WriteLine(@"{""items"":[{""id"":""fixture-decoy-file-id"",""name"":""Fixture decoy.txt"",""folder"":false},{""id"":""fixture-folder-id"",""name"":""Fixture folder"",""folder"":true}],""more"":false}");
+                    Console.WriteLine(@"{""items"":[{""id"":""fixture-decoy-file-id"",""name"":""Fixture decoy.txt"",""folder"":false},{""id"":""fixture-folder-id"",""name"":""Fixture folder"",""folder"":true},{""id"":""fixture-empty-folder-id"",""name"":""Fixture empty lab"",""folder"":true}],""more"":false}");
                 else
                     return Reject("unexpected folder ID");
                 return 0;
@@ -241,12 +251,73 @@ internal static class FakeOneUp
                     return Reject("choose a Word, Excel or PowerPoint file");
                 Console.WriteLine(@"{""handler"":""ms-word"",""has_webdav_address"":true,""has_browser_address"":true}");
                 return 0;
+            case "write-check":
+                if (ValueAfter(args, "--drive-id") != Business && ValueAfter(args, "--drive-id") != Library)
+                    return Reject("unexpected write target");
+                if (Array.IndexOf(args, "--run") < 0)
+                    return 0;
+                if (ValueAfter(args, "--folder-id") != "fixture-empty-folder-id")
+                    return Reject("unsafe fixture scope");
+                if (scenario == "write-failure" && ValueAfter(args, "--drive-id") == Business && Array.IndexOf(args, "--replacement-race") >= 0)
+                    return Reject("Microsoft returned HTTP 403");
+                if (Array.IndexOf(args, "--prepare-pilot") >= 0)
+                {
+                    string workspace = Path.Combine(Path.GetTempPath(), "oneup-org-pilot-" + Guid.NewGuid().ToString("N").Substring(0,16));
+                    Directory.CreateDirectory(Path.Combine(workspace, "files"));
+                    File.WriteAllText(Path.Combine(workspace, "org-pilot.dpapi"), ValueAfter(args, "--drive-id"));
+                    Console.WriteLine("{\"workspace\":\"" + workspace.Replace("\\", "\\\\") + "\"}");
+                }
+                return 0;
             default:
                 return Reject("unexpected org-check command");
         }
     }
+
+    private static int Product(string[] args, string scenario)
+    {
+        string dir = ValueAfter(args, "--data-dir");
+        if (dir.Length == 0 || !Path.GetFullPath(dir).StartsWith(Path.GetTempPath(), StringComparison.OrdinalIgnoreCase))
+            return Reject("missing isolated data directory");
+        if (args[0] == "org-pilot")
+        {
+            string files = Path.Combine(dir, "files");
+            string moveMarker = Path.Combine(dir, "moved");
+            if (Array.IndexOf(args, "move-out") >= 0)
+                File.WriteAllText(moveMarker, "fixture");
+            if (Array.IndexOf(args, "sync") >= 0 && !File.Exists(Path.Combine(files, "cloud-note.txt")))
+                File.WriteAllText(Path.Combine(files, "cloud-note.txt"), "synthetic cloud revision 1\r\n");
+            if (Array.IndexOf(args, "files") >= 0)
+            {
+                byte[] bytes = File.ReadAllBytes(Path.Combine(files, "local-note.txt"));
+                string listing = bytes.Length == 1 && bytes[0] == 81
+                    ? @"{""files"":[{""name"":""local-note.txt"",""size"":1,""quickxor"":[81,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0]}]}"
+                    : @"{""files"":[]}";
+                if (scenario == "write-failure" && File.Exists(moveMarker) && File.ReadAllText(Path.Combine(dir, "org-pilot.dpapi")) == Business)
+                    listing = @"{""files"":[{""name"":""cloud-note.txt""}]}";
+                Console.WriteLine(listing);
+            }
+            return 0;
+        }
+        string marker = Path.Combine(dir, "work-account.dpapi");
+        if (Array.IndexOf(args, "login") >= 0)
+        {
+            if (ValueAfter(args, "--user") != UserId)
+                return Reject("Use a separate data folder for a different work account or application");
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(marker, "fixture");
+        }
+        if (Array.IndexOf(args, "sync") >= 0 && (ValueAfter(args, "--folder-id") != "fixture-empty-folder-id" || Array.IndexOf(args, "--pair-only") < 0))
+            return Reject("unsafe product pair");
+        if (Array.IndexOf(args, "organization") >= 0)
+            return Reject("This qualification profile has no saved sign-in");
+        if (Array.IndexOf(args, "start") >= 0)
+            Console.WriteLine("oneupd started (output in private path).");
+        return 0;
+    }
 }
 '@
+
+    Copy-Item -LiteralPath $fakeCli -Destination (Join-Path $fixtureDir 'oneupd.exe')
 
     $env:ONEUP_COMMUNITY_TEST_TRACE = $tracePath
     $offline = Invoke-Runner 'offline' $fakeCli
@@ -309,6 +380,54 @@ internal static class FakeOneUp
     Assert-Status $unsupported 'business_verify_file' 'pass'
     Assert-PassingTarget $unsupported 'sharepoint'
 
+    $writeArgs = $liveArgs + @('-CheckTimeoutSeconds', '10', '-WriteChecks', '-LabFolderName', 'Fixture empty lab')
+    foreach ($case in 'write-failure', 'write-nonempty') {
+        Clear-Content -LiteralPath $tracePath
+        $rows = Invoke-Runner $case $fakeCli $writeArgs
+        foreach ($id in 'lab_folder_lookup', 'lab_folder', 'write_sign_in', 'write_contract', 'replacement_race', 'delta_contract', 'pilot_setup',
+            'two_way_sync', 'move_out_hold', 'pilot_cleanup', 'write_credentials_cleanup', 'product_sign_in', 'product_pair',
+            'product_empty_guard', 'product_binding', 'product_agent_start', 'product_agent_stop', 'product_sign_out', 'product_credentials_forgotten') {
+            Assert-Status $rows "sharepoint_$id" 'pass'
+        }
+        if ($case -eq 'write-failure') {
+            Assert-Status $rows 'business_replacement_race' 'fail'
+            Assert-Status $rows 'business_two_way_sync' 'pass'
+            Assert-Status $rows 'business_move_out_hold' 'fail'
+            Assert ($rows['business_move_out_hold'].reason -eq 'unexpected_cloud_reupload') 'Move-out regression was missed.'
+            Assert-Status $rows 'business_product_credentials_forgotten' 'pass'
+        } else {
+            Assert-Status $rows 'business_lab_folder' 'blocked'
+            Assert-Status $rows 'business_write_contract' 'blocked'
+            Assert-Status $rows 'business_product_pair' 'blocked'
+        }
+    }
+
+    # Exercise the manual input conversion independently of terminal prompts.
+    . (Join-Path $PSScriptRoot 'microsoft365-community-product.ps1')
+    $answers = [Collections.Generic.Queue[string]]::new()
+    foreach ($id in $manualCases.Keys) {
+        $caseAnswers = switch ($id) {
+            'sharepoint_permission_loss' { @('f') }
+            'rds_20_sessions' { @('p', '20', '120', '800', '512', '40', '2') }
+            'rds_50_sessions' { @('p', '43', '', '', '', '200', '') }
+            default { @('') }
+        }
+        foreach ($answer in $caseAnswers) { $answers.Enqueue($answer) }
+    }
+    $manual = @{}
+    function Read-Host($Prompt) { $answers.Dequeue() }
+    function Add-Result($Id, $Status, $Reason, $Duration, $Metrics, $Evidence) {
+        $manual[$Id] = @{ status = $Status; reason = $Reason; metrics = $Metrics; evidence = $Evidence }
+    }
+    Read-ManualMatrix
+    Assert-Status $manual 'sharepoint_permission_loss' 'fail'
+    Assert-Status $manual 'rds_20_sessions' 'pass'
+    Assert ($manual['rds_20_sessions'].metrics.hydration_p95_ms -eq 800) 'Missing sanitized RDS metric.'
+    Assert ($manual['rds_20_sessions'].evidence -eq 'tester_observed') 'Manual evidence was marked as automated.'
+    Assert-Status $manual 'rds_50_sessions' 'fail'
+    Assert (!$manual['rds_50_sessions'].metrics.ContainsKey('host_cpu_percent')) 'An invalid metric was reported.'
+    Assert ($answers.Count -eq 0) 'Manual fixture has unexpected prompts.'
+
     if ($CliPath) {
         $nativeCli = (Resolve-Path -LiteralPath $CliPath).ProviderPath
         $native = Invoke-Runner 'native-offline' $nativeCli
@@ -319,6 +438,7 @@ internal static class FakeOneUp
 } finally {
     $env:ONEUP_COMMUNITY_TEST_CASE = $previousCase
     $env:ONEUP_COMMUNITY_TEST_TRACE = $previousTrace
+    $env:TEMP = $previousTemp
     $resolvedFixture = (Resolve-Path -LiteralPath $fixtureDir).ProviderPath
     if ($resolvedFixture -eq $fixtureDir -and [IO.Path]::GetDirectoryName($resolvedFixture) -eq $tempRoot) {
         Remove-Item -LiteralPath $resolvedFixture -Recurse -Force
