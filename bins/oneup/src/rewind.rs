@@ -155,6 +155,33 @@ fn mark_of(v: &Value) -> Option<Mark> {
     }))
 }
 
+/// Folders up to the drive's root, by ID and name.
+fn chain_json(up: &[(RemoteId, String)]) -> Value {
+    Value::Array(up.iter().map(|(id, n)| json!([id.0, n])).collect())
+}
+
+fn chain_of(v: &Value) -> Option<Vec<(RemoteId, String)>> {
+    v.as_array()?
+        .iter()
+        .map(|e| Some((RemoteId(e.get(0)?.as_str()?.to_string()), e.get(1)?.as_str()?.to_string())))
+        .collect()
+}
+
+fn chains_json(m: &BTreeMap<Key, Vec<(RemoteId, String)>>) -> Value {
+    Value::Array(m.iter().map(|(k, up)| json!({ "key": key_json(k), "up": chain_json(up) })).collect())
+}
+
+/// An approval written before these were kept has none: a removal is then
+/// taken only under the folders shown, or ones the rewind moved.
+fn chains_of(v: Option<&Value>) -> Option<BTreeMap<Key, Vec<(RemoteId, String)>>> {
+    let Some(v) = v else { return Some(BTreeMap::new()) };
+    let mut out = BTreeMap::new();
+    for e in v.as_array()? {
+        out.insert(key_of(e.get("key")?)?, chain_of(e.get("up")?)?);
+    }
+    Some(out)
+}
+
 fn effect_json(e: &Effect) -> Value {
     let content = |c: &Option<(i64, oneup_sync::Hash)>| c.map(|(s, h)| json!([s, hex(&h)]));
     match e {
@@ -162,7 +189,7 @@ fn effect_json(e: &Effect) -> Value {
             json!({ "place": { "to": to.0, "name": name, "content": content(c) } })
         }
         Effect::Content(c) => json!({ "content": content(&Some(*c)) }),
-        Effect::Remove { up } => json!({ "remove": up.iter().map(|(id, n)| json!([id.0, n])).collect::<Vec<_>>() }),
+        Effect::Remove { up } => json!({ "remove": chain_json(up) }),
         Effect::Local { at } => json!({ "local": at }),
         Effect::Forget => json!("forget"),
     }
@@ -189,12 +216,7 @@ fn effect_of(v: &Value) -> Option<Effect> {
         return Some(Effect::Content(content(c)??));
     }
     if let Some(up) = v.get("remove") {
-        let up = up
-            .as_array()?
-            .iter()
-            .map(|e| Some((RemoteId(e.get(0)?.as_str()?.to_string()), e.get(1)?.as_str()?.to_string())))
-            .collect::<Option<Vec<_>>>()?;
-        return Some(Effect::Remove { up });
+        return Some(Effect::Remove { up: chain_of(up)? });
     }
     Some(Effect::Local { at: v.get("local")?.as_str()?.to_string() })
 }
@@ -231,6 +253,7 @@ impl Job {
                 "effects": effects_json(&a.effects),
                 "between": marks_json(&a.between),
                 "left": marks_json(&a.left),
+                "above": chains_json(&a.above),
                 "follows": a.follows.iter().map(|k| format!("{k:032x}")).collect::<Vec<_>>(),
             })
         });
@@ -253,6 +276,7 @@ impl Job {
                 effects: effects_of(a.get("effects"))?,
                 between: marks_of(a.get("between"))?,
                 left: marks_of(a.get("left"))?,
+                above: chains_of(a.get("above"))?,
                 follows: a
                     .get("follows")?
                     .as_array()?
@@ -594,7 +618,9 @@ pub fn ran(
     let own: HashSet<&Op> = steps.ops.iter().collect();
     let done: Vec<&Op> = report.done.iter().filter(|op| own.contains(op)).collect();
     for op in &done {
-        approval.ran(op, oneup_exec::rewind_mark(o, op)?);
+        let mark = oneup_exec::rewind_mark(o, op)?;
+        let above = oneup_exec::rewind_above(o, &mark)?;
+        approval.ran(op, mark, above);
         let follows = oneup_exec::rewind_follows(o, op)?;
         approval.follows.extend(follows.iter().map(|f| oneup_gate::follow_key(f).0));
     }
@@ -973,6 +999,10 @@ mod tests {
         let spot = Spot { parent: RemoteId("A!2".into()), name: "a b.txt".into(), size: 5, hash: Some([9; 20]) };
         approval.left.insert(Key::Cloud(RemoteId("A!3".into())), Mark::Cloud(spot.clone()));
         approval.between.insert(Key::Cloud(RemoteId("A!4".into())), Mark::Cloud(spot));
+        approval.above.insert(
+            Key::Cloud(RemoteId("A!3".into())),
+            vec![(RemoteId("A!2".into()), "b".into()), (RemoteId("A!0".into()), String::new())],
+        );
         approval.follows.insert(7);
         let job = Job {
             folder: "/docs".into(),

@@ -952,38 +952,108 @@ impl Builder {
             })
             .collect();
         let mut waits: BTreeSet<Slot> = BTreeSet::new();
+        let mut waiting: BTreeSet<RemoteId> = BTreeSet::new();
         let mut restores = Vec::with_capacity(self.restores.len());
         for (d, op, p) in std::mem::take(&mut self.restores) {
-            let slot = match op.rewind_step() {
-                Some(Step::Restore { to, name, .. }) => Some((to.clone(), fold(name))),
-                _ => None,
+            let (slot, id) = match op.rewind_step() {
+                Some(Step::Restore { id, to, name, .. }) => (Some((to.clone(), fold(name))), Some(id.clone())),
+                _ => (None, None),
             };
             match slot {
                 Some(slot) if emptied.contains(&slot) || moved.contains(&slot) => {
                     waits.insert(slot);
+                    waiting.extend(id);
                     self.out.later.push((op, p));
                 }
                 _ => restores.push((d, op, p)),
             }
         }
         self.restores = restores;
-        // An item holding a waiting restore's name that moves into what's
-        // restored can't go before it: it frees the name first, under a
-        // temporary name where it is, and the next round moves it on.
-        for (_, op, _) in &mut self.resets {
-            if let Op::Rewind { sid, step } = op
-                && let Step::Reset { from, place, toward, .. } = &mut **step
-                && let Some((to, _)) = place.as_ref()
-                && restored.contains(to)
-                && waits.contains(&(from.parent.clone(), fold(&from.name)))
-                && !is_temporary(&from.name)
-            {
-                if toward.is_none() {
-                    *toward = place.clone();
+        // Moves that need a waiting restore first: into what's restored, or
+        // into a name held by such a move (which leaves only once it's back).
+        let mut after_restore = vec![false; self.resets.len()];
+        loop {
+            let freed_after: BTreeSet<Slot> = self
+                .resets
+                .iter()
+                .zip(&after_restore)
+                .filter(|(_, a)| **a)
+                .filter_map(|((_, op, _), _)| slot_of(op).map(|(_, now)| now))
+                .collect();
+            let mut grew = false;
+            for ((_, op, _), a) in self.resets.iter().zip(after_restore.iter_mut()) {
+                if !*a
+                    && let Some((target, now)) = slot_of(op)
+                    && target != now
+                    && (waiting.contains(&target.0) || freed_after.contains(&target))
+                {
+                    *a = true;
+                    grew = true;
                 }
-                *place = Some((from.parent.clone(), temporary(&from.name, *sid)));
+            }
+            if !grew {
+                break;
             }
         }
+        // An item holding a waiting restore's name that moves into what's
+        // restored, directly or behind another move, can't go before it: it
+        // frees the name first, under a temporary name where it is, and the
+        // next round moves it on. One in a folder that holds the name and
+        // goes once emptied (or in a folder in it) can't wait for the
+        // restore either: it leaves, under a temporary name beside that
+        // folder. Any other such move waits for a later round, with the
+        // restore.
+        let removed: HashMap<RemoteId, Slot> = self
+            .remove_folders
+            .iter()
+            .map(|(_, o, _)| o)
+            .chain(self.out.later.iter().map(|(o, _)| o))
+            .filter_map(|op| match op.rewind_step()? {
+                Step::Remove { remote, from, .. } => Some((remote.id.clone(), (from.parent.clone(), fold(&from.name)))),
+                _ => None,
+            })
+            .collect();
+        let beside_holder = |folder: &RemoteId| -> Option<RemoteId> {
+            let mut slot = removed.get(folder)?;
+            for _ in 0..removed.len() {
+                if waits.contains(slot) {
+                    return Some(slot.0.clone());
+                }
+                slot = removed.get(&slot.0)?;
+            }
+            None
+        };
+        let mut resets = Vec::with_capacity(self.resets.len());
+        for ((d, mut op, p), after) in std::mem::take(&mut self.resets).into_iter().zip(after_restore) {
+            let mut holds = false;
+            if let Op::Rewind { sid, step } = &mut op
+                && let Step::Reset { from, place, toward, .. } = &mut **step
+                && let Some((to, _)) = place.as_ref()
+                && !is_temporary(&from.name)
+            {
+                let folder =
+                    if (after || restored.contains(to)) && waits.contains(&(from.parent.clone(), fold(&from.name))) {
+                        Some(from.parent.clone())
+                    } else if after {
+                        beside_holder(&from.parent)
+                    } else {
+                        None
+                    };
+                if let Some(folder) = folder {
+                    if toward.is_none() {
+                        *toward = place.clone();
+                    }
+                    *place = Some((folder, temporary(&from.name, *sid)));
+                    holds = true;
+                }
+            }
+            if after && !holds {
+                self.out.later.push((op, p));
+            } else {
+                resets.push((d, op, p));
+            }
+        }
+        self.resets = resets;
         for (_, op, _) in &mut self.resets {
             if let Op::Rewind { sid, step } = op
                 && let Step::Reset { from, place: Some((to, name)), toward, .. } = &mut **step
@@ -1186,7 +1256,10 @@ fn local_path<T: Trees + ?Sized>(t: &T, id: LocalId) -> Result<Option<String>, T
 /// Cloud folder `dir` and every folder above it, by ID and name, up to and
 /// including the drive's root (its name empty), by the Remote tree. `None`:
 /// one of them isn't there (or the chain is too deep to say).
-fn remote_up<T: Trees + ?Sized>(t: &T, dir: Option<&RemoteId>) -> Result<Option<Vec<(RemoteId, String)>>, T::Error> {
+pub fn remote_up<T: Trees + ?Sized>(
+    t: &T,
+    dir: Option<&RemoteId>,
+) -> Result<Option<Vec<(RemoteId, String)>>, T::Error> {
     let mut out = Vec::new();
     let Some(mut cur) = dir.cloned() else { return Ok(None) };
     for _ in 0..4096 {
@@ -1375,6 +1448,12 @@ pub struct Job {
     pub effects: BTreeMap<Key, Effect>,
     pub between: BTreeMap<Key, Mark>,
     pub left: BTreeMap<Key, Mark>,
+    /// The folders above where the rewind's own last step left each item
+    /// (its folder, up to the drive's root, as [`Step::Remove::up`] has
+    /// them), read right after the step ran: a removal under a folder the
+    /// rewind moved is taken under these, and under no folder someone else
+    /// moved there since.
+    pub above: BTreeMap<Key, Vec<(RemoteId, String)>>,
     /// What this PC is to do to follow the changes its steps made, by key
     /// (`oneup_gate::follow_key`; the caller adds them as steps run and
     /// drops each once done): approved with the rewind.
@@ -1422,19 +1501,31 @@ impl Job {
         }
     }
 
-    /// Whether every place in chain `now` (folder, name, parent) is one in
-    /// the approved chain `approved`, or where the rewind's own last step
-    /// left that folder ([`Job::ran`]).
+    /// Whether every place in chain `now` (folder, name, parent), from the
+    /// removed item's folder up, is one in the approved chain `approved`,
+    /// or where the rewind's own last step left that folder ([`Job::ran`]),
+    /// or, above such a folder, one of the folders that were above it right
+    /// after that step ([`Job::above`]).
     fn moved_by_us(&self, approved: &[(RemoteId, String)], now: &[(RemoteId, String)]) -> bool {
         let at =
             |c: &[(RemoteId, String)], i: usize| (c[i].0.clone(), fold(&c[i].1), c.get(i + 1).map(|x| x.0.clone()));
-        let known: BTreeSet<_> = (0..approved.len()).map(|i| at(approved, i)).collect();
-        (0..now.len()).all(|i| {
+        let mut known: BTreeSet<_> = (0..approved.len()).map(|i| at(approved, i)).collect();
+        for i in 0..now.len() {
             let (id, name, parent) = at(now, i);
-            known.contains(&(id.clone(), name.clone(), parent.clone()))
-                || matches!(self.left.get(&Key::Cloud(id)), Some(Mark::Cloud(s))
-                    if fold(&s.name) == name && Some(&s.parent) == parent.as_ref())
-        })
+            if known.contains(&(id.clone(), name.clone(), parent.clone())) {
+                continue;
+            }
+            let key = Key::Cloud(id);
+            let ours = matches!(self.left.get(&key), Some(Mark::Cloud(s))
+                if fold(&s.name) == name && Some(&s.parent) == parent.as_ref());
+            if !ours {
+                return false;
+            }
+            if let Some(above) = self.above.get(&key) {
+                known.extend((0..above.len()).map(|j| at(above, j)));
+            }
+        }
+        true
     }
 
     /// Of a round's steps `ops` (each shown at the path of the same place
@@ -1449,9 +1540,15 @@ impl Job {
             .partition(|(op, _)| self.accepts(op) && op.subjects().0.is_none_or(|s| !refused.contains(&s)))
     }
 
-    /// Step `op` ran and left its item in state `now`.
-    pub fn ran(&mut self, op: &Op, now: Mark) {
+    /// Step `op` ran and left its item in state `now`, under the folders
+    /// `above` (its folder up to the drive's root, by [`remote_up`]; `None`:
+    /// not in OneDrive, or not known).
+    pub fn ran(&mut self, op: &Op, now: Mark, above: Option<Vec<(RemoteId, String)>>) {
         if let Some((key, _)) = mark_of(op) {
+            match above {
+                Some(a) => self.above.insert(key.clone(), a),
+                None => self.above.remove(&key),
+            };
             self.left.insert(key, now);
         }
     }
@@ -1517,8 +1614,38 @@ mod tests {
                 },
             ),
             Mark::Cloud(spot),
+            None,
         );
         assert!(job.accepts(&remove(&moved)), "moved by the rewind's own step");
+    }
+
+    /// Above a folder the rewind moved, the folders are those it was under
+    /// right after it moved: ones it wasn't under before are taken, and not
+    /// once someone else moved them.
+    #[test]
+    fn a_removal_is_taken_under_the_folders_the_rewind_moved_it_into() {
+        let shown = [("sub", "sub"), ("docs", "docs"), ("root", "")];
+        let mut job = Job::approve(&[remove(&shown)]);
+        let now = [("sub", "sub"), ("docs", "docs"), ("old", "old"), ("root", "")];
+        assert!(!job.accepts(&remove(&now)), "docs moved into old by someone else");
+        // The rewind moved docs into old.
+        let from = Spot { parent: id("root"), name: "docs".into(), size: 0, hash: None };
+        let step = Step::Reset {
+            remote: RemotePre { id: id("docs"), etag: "e".into() },
+            from,
+            place: Some((id("old"), "docs".into())),
+            content: None,
+            toward: None,
+        };
+        let there = Spot { parent: id("old"), name: "docs".into(), size: 0, hash: None };
+        let above = vec![(id("old"), "old".to_string()), (id("root"), String::new())];
+        job.ran(&Op::rewind(3, step.clone()), Mark::Cloud(there.clone()), Some(above));
+        assert!(job.accepts(&remove(&now)), "under the folders it was moved into");
+        let elsewhere = [("sub", "sub"), ("docs", "docs"), ("old", "old"), ("other", "other"), ("root", "")];
+        assert!(!job.accepts(&remove(&elsewhere)), "old moved since, by someone else");
+        // Not known where it went: only the folders shown.
+        job.ran(&Op::rewind(3, step), Mark::Cloud(there), None);
+        assert!(!job.accepts(&remove(&now)), "the folders above it not known");
     }
 
     /// What's left of a two-part step, and the move on from a temporary
@@ -1549,7 +1676,7 @@ mod tests {
         // Once the rewind's own step put the content back and the item under
         // its temporary name: the move on, without the content, is what's left.
         let there = Spot { parent: id("docs"), name: "a.txt.oneup-rewind-1".into(), size: 3, hash: Some([7; 20]) };
-        job.ran(&approved, Mark::Cloud(there.clone()));
+        job.ran(&approved, Mark::Cloud(there.clone()), None);
         let on = Op::rewind(
             1,
             Step::Reset {
