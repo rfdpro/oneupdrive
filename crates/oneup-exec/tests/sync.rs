@@ -1686,7 +1686,8 @@ impl Sync {
             let ran: Vec<&Op> = report.done.iter().filter(|o| matches!(o, Op::Rewind { .. })).collect();
             for op in &ran {
                 let mark = store.read(|o| oneup_exec::rewind_mark(o, op)).unwrap();
-                job.ran(op, mark);
+                let above = store.read(|o| oneup_exec::rewind_above(o, &mark)).unwrap();
+                job.ran(op, mark, above);
                 let follows = store.read(|o| oneup_exec::rewind_follows(o, op)).unwrap();
                 job.follows.extend(follows.iter().map(|f| oneup_gate::follow_key(f).0));
             }
@@ -7801,6 +7802,54 @@ async fn a_folder_restored_into_the_name_of_what_moves_into_it_comes_back() {
         r.ops.iter().any(|o| matches!(o.rewind_step(),
             Some(Step::Reset { from, place: Some((to, name)), .. }) if *to == from.parent && name.starts_with("sub.oneup-rewind-"))),
         "x.txt frees the name where it is: {r:?}"
+    );
+    assert_eq!(s.rewind_to("/docs", at, |_| {}).await, 0);
+    assert_eq!(inside(&local_tree(&s.dir.0), "/docs"), then, "the folder is as it was");
+    assert!(!cloud.tree().keys().any(|p| p.contains(".oneup-rewind-")), "{:?}", cloud.tree());
+    assert_eq!(s.synced_part(local_tree(&s.dir.0)), s.synced_part(cloud.tree()));
+}
+
+#[tokio::test]
+async fn a_folder_restored_into_the_name_of_what_moves_behind_it_comes_back() {
+    // sub held x.txt, beside y.txt; since, y.txt was renamed w, x.txt moved
+    // out to y.txt, sub deleted and w renamed sub. Rewinding docs: sub comes
+    // back under its name, held by w until it moves back to y.txt, held by
+    // x.txt until it moves into sub. w frees the name first under a
+    // temporary one, and x.txt waits with the restore.
+    let cloud = Fake::new();
+    let mut s = Sync::new("rewind-restore-chain", cloud.clone());
+    write(&s.p("docs/sub/x.txt"), b"x");
+    write(&s.p("docs/y.txt"), b"yy");
+    s.settle().await;
+    let then = inside(&local_tree(&s.dir.0), "/docs");
+    let at = moment();
+    std::fs::rename(s.p("docs/y.txt"), s.p("docs/w")).unwrap();
+    s.settle().await;
+    std::fs::rename(s.p("docs/sub/x.txt"), s.p("docs/y.txt")).unwrap();
+    s.settle().await;
+    std::fs::remove_dir(s.p("docs/sub")).unwrap();
+    s.settle().await;
+    std::fs::rename(s.p("docs/w"), s.p("docs/sub")).unwrap();
+    s.settle().await;
+    let r = s
+        .obs
+        .store()
+        .read(|o| {
+            let sid = oneup_sync::rewind::folder_at(o, o, &["docs"], at)?.unwrap();
+            oneup_sync::rewind::plan(o, o, sid, at, 1000).map_err(|e| oneup_store::Error::Corrupt(format!("{e:?}")))
+        })
+        .unwrap();
+    use oneup_sync::rewind::Step;
+    assert!(r.later.iter().any(|(o, _)| matches!(o.rewind_step(), Some(Step::Restore { name, .. }) if name == "sub")));
+    assert!(
+        r.ops.iter().any(|o| matches!(o.rewind_step(),
+            Some(Step::Reset { from, place: Some((to, name)), .. }) if *to == from.parent && name.starts_with("sub.oneup-rewind-"))),
+        "w frees the name where it is: {r:?}"
+    );
+    assert!(
+        r.later.iter().any(|(o, _)| matches!(o.rewind_step(),
+            Some(Step::Reset { from, .. }) if from.name == "y.txt")),
+        "x.txt waits with the restore: {r:?}"
     );
     assert_eq!(s.rewind_to("/docs", at, |_| {}).await, 0);
     assert_eq!(inside(&local_tree(&s.dir.0), "/docs"), then, "the folder is as it was");

@@ -341,6 +341,17 @@ pub fn rewind_mark(o: &oneup_store::Ops<'_>, op: &Op) -> oneup_store::Result<Mar
     })
 }
 
+/// The folders above an item a rewind step left in state `now` (its folder
+/// up to the drive's root, as the store has them now), for
+/// [`oneup_sync::rewind::Job::ran`]. `None`: not in OneDrive, or a folder
+/// above isn't known.
+pub fn rewind_above(o: &oneup_store::Ops<'_>, now: &Mark) -> oneup_store::Result<Option<Vec<(RemoteId, String)>>> {
+    match now {
+        Mark::Cloud(s) => oneup_sync::rewind::remote_up(o, Some(&s.parent)),
+        _ => Ok(None),
+    }
+}
+
 /// What this PC is to do to follow rewind step `op`, which just ran, bound
 /// to the state it left the item in, as the store has it now.
 pub fn rewind_follows(o: &oneup_store::Ops<'_>, op: &Op) -> oneup_store::Result<Vec<oneup_gate::Follow>> {

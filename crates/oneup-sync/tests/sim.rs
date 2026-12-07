@@ -1898,7 +1898,12 @@ fn rewind(w: &mut World, folder: Sid, at: i64, debug: bool) -> (BTreeSet<String>
         let mut progress = false;
         for (op, path) in &todo {
             if w.apply_logged(op) {
-                job.ran(op, mark_now(w, op));
+                let mark = mark_now(w, op);
+                let above = match &mark {
+                    Mark::Cloud(s) => oneup_sync::rewind::remote_up(&*w, Some(&s.parent)).unwrap_or(None),
+                    _ => None,
+                };
+                job.ran(op, mark, above);
                 progress = true;
                 continue;
             }
