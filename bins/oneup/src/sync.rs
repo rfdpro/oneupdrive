@@ -993,8 +993,6 @@ pub struct CloudFull {
 /// waits for the next one ([`Engine::pins_pending`]).
 const PIN_SLICE: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// Drops from `ops` (freeing operations) the files a pin rule keeps, and
-/// sets their pin back. Returns how many.
 /// Drops from `ops` (freeing operations) the files a folder above keeps
 /// (`pinrules::kept_by_folder_above`), unless freed by name. Returns how
 /// many.
@@ -1020,6 +1018,8 @@ fn keep_by_folder(store: &Store, ops: &mut Vec<Op>) -> Result<usize> {
     Ok(kept)
 }
 
+/// Drops from `ops` (freeing operations) the files a pin rule keeps, and
+/// sets their pin back. Returns how many.
 fn keep_pinned(
     store: &mut Store,
     pinner: &mut dyn crate::pinrules::Pinner,
@@ -1624,10 +1624,12 @@ impl Engine {
         let mut ops = oneup_exec::placement::free_ops(&store, self.vault.is_some())?;
         // A folder above that keeps it (the user's pin) wins over "Free up
         // space" chosen on a folder above; on the file itself, it's freed.
+        // These stand pass after pass while nothing changes: logged once per
+        // count, not every pass.
         let kept = keep_by_folder(&store, &mut ops)?;
         if kept > 0 {
             let detail = format!("{kept} item(s) kept on this PC by a folder above, though set to free up space");
-            log_activity(&mut store, vec![notice(ActivityOutcome::Note, "keep", detail)])?;
+            self.log_once(&mut store, format!("kept by folder {kept}"), notice(ActivityOutcome::Note, "keep", detail))?;
         }
         // A pin rule wins over "Free up space" chosen in File Explorer: the
         // file isn't freed and gets its pin back.
@@ -1635,7 +1637,11 @@ impl Engine {
             let kept = keep_pinned(&mut store, &mut pinner, &pins, &mut ops)?;
             if kept > 0 {
                 let detail = format!("{kept} item(s) kept on this PC by pin rules, though set to free up space");
-                log_activity(&mut store, vec![notice(ActivityOutcome::Note, "keep", detail)])?;
+                self.log_once(
+                    &mut store,
+                    format!("kept by rules {kept}"),
+                    notice(ActivityOutcome::Note, "keep", detail),
+                )?;
             }
         }
         let note = self.space_policy(&mut store, Path::new(&root.path), &pins, &mut ops)?;
