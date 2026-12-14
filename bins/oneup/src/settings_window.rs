@@ -940,6 +940,15 @@ mod win {
                 let d = dir.to_path_buf();
                 tokio::task::spawn_blocking(move || settingsapi::conflicts(&d)).await?
             }
+            "conflict_retry" => {
+                let (d, path, local) = (dir.to_path_buf(), text(args, "path"), text(args, "local"));
+                tokio::task::spawn_blocking(move || {
+                    let mut store = oneup_app::setup::open_store(&d, 1024)?;
+                    oneup_app::conflicts::retry(&mut store, &path, &local)
+                })
+                .await??;
+                agent(dir, Call::SyncNow).await
+            }
             "conflict_keep" => {
                 let (d, keep) = (dir.to_path_buf(), text(args, "keep"));
                 let listed = args.get("conflict").cloned().unwrap_or(Value::Null);
@@ -1206,7 +1215,16 @@ mod win {
                 let all: Vec<Value> = oneup_app::problems::list(dir, oneup_app::l10n::current())
                     .await
                     .iter()
-                    .map(oneup_app::problems::Item::to_json)
+                    .map(|item| {
+                        let mut value = item.to_json();
+                        let root = match &item.pair {
+                            None => "main".to_owned(),
+                            Some(name) if oneup_app::vaultpair::is_vault_dir(&item.data_dir) => format!("vault:{name}"),
+                            Some(name) => format!("pair:{name}"),
+                        };
+                        value["root"] = json!(root);
+                        value
+                    })
                     .collect();
                 Ok(json!({ "problems": all }))
             }

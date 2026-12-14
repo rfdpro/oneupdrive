@@ -33,6 +33,8 @@ Missing on either side, with the other side present, means **hold**: report it, 
 Principles behind the table:
 * **A change beats a deletion.** Deleting is only propagated for content the deleting side had last seen.
 * **Conflicts keep both copies.** The local copy is renamed to `name (conflict N).ext` and detached from the Synced item. The next round uploads the renamed copy and downloads the cloud version to the original name. Nothing is overwritten.
+  * When two PCs independently create the same numbered copy with different content, the planner chooses another free number beside the original if its name is still present. Equal copies pair normally.
+  * Recovery lists an unlinked local copy beside its synced original while the upload waits. It has no Synced identity for a discard and cannot enter the answer queue. A retry checks the copy's local ID and sibling again and marks the folder for normal planning. A synced answer requires both local names and parent IDs to agree with the recorded pair.
 * **One operation per item per round.** A move and a content change are separate rounds, so every operation's preconditions are about the state the planner saw.
 * **Replaced local content is in the cloud's version history.** Downloads only replace a local file whose stamp still matches what was last synced (both sides changed is a conflict, which keeps both), so its content is a version OneDrive already has. By default no local copy is kept, but only after the effects layer has proved it by hashing the file under its exclusive handle; otherwise, or with `keep_replaced` on, the old copy goes to the local version store ([below](#version-store-overflow-and-replaced-files)).
 

@@ -935,7 +935,7 @@ fn nested(items: &[crate::unsynced::Item]) -> Vec<bool> {
 pub fn unsynced(dir: &Path) -> Result<Value> {
     use crate::resolve::{Choice, choices};
     let store = crate::setup::open_store(dir, 1024)?;
-    let r = crate::unsynced::load(&store)?;
+    let r = crate::unsynced::for_review(&store)?;
     let backup = crate::flow::get(&store)? == crate::flow::Flow::Backup;
     let queued = store.read(crate::resolve::queued)?;
     let local = store.read(|o| o.meta_get(crate::sync::KEY_LOCAL))?.map(std::path::PathBuf::from);
@@ -989,7 +989,7 @@ pub fn unsynced_preview(
     let choice = crate::resolve::Choice::from_code(choice).with_context(|| format!("unknown choice: {choice}"))?;
     let store = crate::setup::open_store(dir, 1024)?;
     let backup = crate::flow::get(&store)? == crate::flow::Flow::Backup;
-    let record = crate::unsynced::load(&store)?;
+    let record = crate::unsynced::for_review(&store)?;
     let paths = path.map(|p| vec![p.to_string()]);
     let items = crate::resolve::select(&record, Some(choice), paths.as_deref(), backup)?;
     if let [item] = items.as_slice()
@@ -1118,8 +1118,8 @@ pub fn rewind_state(dir: &Path) -> Result<Value> {
 /// The Recovery page's conflicts (`crate::conflicts`).
 pub fn conflicts(dir: &Path) -> Result<Value> {
     let store = crate::setup::open_store(dir, 1024)?;
-    let listed = store.read(crate::conflicts::list)?;
-    Ok(listed.iter().map(crate::conflicts::to_json).collect())
+    let (listed, waiting) = store.read(crate::conflicts::review)?;
+    Ok(waiting.iter().map(|p| p.to_json()).chain(listed.iter().map(crate::conflicts::to_json)).collect())
 }
 
 /// Queues keeping one copy of a conflict, as the page listed it (`keep`:

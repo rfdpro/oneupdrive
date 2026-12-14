@@ -157,6 +157,19 @@ pub fn conflict_name(name: &str, kind: NodeKind, taken: &mut BTreeSet<String>) -
     }
 }
 
+/// Inverse of [`conflict_candidate`] for file names.
+pub fn conflict_original(name: &str) -> Option<String> {
+    let (stem, rest) = name.rsplit_once(" (conflict ")?;
+    let (n, ext) = rest.split_once(')')?;
+    if stem.is_empty() || n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) || n.starts_with('0') {
+        return None;
+    }
+    if !(ext.is_empty() || (ext.starts_with('.') && !ext.contains(['(', ')']))) {
+        return None;
+    }
+    Some(format!("{stem}{ext}"))
+}
+
 /// The `n`th name [`conflict_name`] tries: `name (conflict N).ext`. For a
 /// caller that asks whether each is taken instead of listing every name
 /// in the folder first. An item under a staging name gets a conflict name
@@ -859,7 +872,12 @@ fn pair_new<T: Trees + ?Sized>(cx: &mut Ctx<'_, T>, l: LocalNode, r: RemoteNode)
     } else if let Some(dir) = cx.local_dir {
         // Different content (or file vs folder): keep both. The local one
         // moves aside and is uploaded under its new name next round.
-        let name = conflict_name(&l.name, l.kind, &mut cx.taken);
+        // Two PCs can independently choose the same numbered copy. If
+        // their original is still here, keep both edits beside it instead
+        // of making a conflict copy of a conflict copy.
+        let original = conflict_original(&l.name)
+            .filter(|s| l.kind == NodeKind::File && r.kind == NodeKind::File && cx.taken.contains(&fold(s)));
+        let name = conflict_name(original.as_deref().unwrap_or(&l.name), l.kind, &mut cx.taken);
         cx.out.push(Op::RenameLocal { local: lpre(&l), dir, name });
     }
 }

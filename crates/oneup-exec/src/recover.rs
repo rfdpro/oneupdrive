@@ -129,24 +129,7 @@ pub enum Keep {
     Copy,
 }
 
-/// The file name a conflict copy's name was made from
-/// ([`oneup_sync::conflict_candidate`]: `stem (conflict N).ext` from
-/// `stem.ext`); `None` if `name` isn't one.
-pub fn conflict_original(name: &str) -> Option<String> {
-    let at = name.rfind(" (conflict ")?;
-    let rest = &name[at + " (conflict ".len()..];
-    let close = rest.find(')')?;
-    let (n, ext) = (&rest[..close], &rest[close + 1..]);
-    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) || n.starts_with('0') {
-        return None;
-    }
-    // What follows is the extension, or nothing.
-    if !(ext.is_empty() || (ext.starts_with('.') && !ext.contains(['(', ')']))) {
-        return None;
-    }
-    let stem = &name[..at];
-    (!stem.is_empty()).then(|| format!("{stem}{ext}"))
-}
+pub use oneup_sync::conflict_original;
 
 /// Whether `name` is a conflict copy's name of `of`: `stem (conflict N).ext`.
 pub fn is_conflict_copy(name: &str, of: &str) -> bool {
@@ -158,6 +141,7 @@ pub fn is_conflict_copy(name: &str, of: &str) -> bool {
 /// of the folder's records, one pass over them (each name parsed once,
 /// matched through the folded names), and each pair's two local rows.
 pub fn conflicts_in(o: &Ops<'_>, folder: Sid) -> oneup_store::Result<Vec<Conflict>> {
+    let Some(dir) = o.synced_get(folder)?.and_then(|b| b.local) else { return Ok(Vec::new()) };
     let kids = o.synced_children(folder)?;
     let files: std::collections::HashMap<String, &oneup_sync::Base> =
         kids.iter().filter(|b| b.kind == NodeKind::File).map(|b| (oneup_sync::fold(&b.name), b)).collect();
@@ -165,17 +149,19 @@ pub fn conflicts_in(o: &Ops<'_>, folder: Sid) -> oneup_store::Result<Vec<Conflic
     for copy in kids.iter().filter(|b| b.kind == NodeKind::File) {
         let Some(name) = conflict_original(&copy.name) else { continue };
         let Some(original) = files.get(&oneup_sync::fold(&name)).filter(|b| b.sid != copy.sid) else { continue };
-        let (Some(a), Some(b)) = (local_copy(o, original)?, local_copy(o, copy)?) else { continue };
+        let (Some(a), Some(b)) = (local_copy(o, dir, original)?, local_copy(o, dir, copy)?) else { continue };
         out.push(Conflict { folder, original: a, copy: b });
     }
     out.sort_by(|a, b| a.original.name.cmp(&b.original.name).then(a.copy.name.cmp(&b.copy.name)));
     Ok(out)
 }
 
-fn local_copy(o: &Ops<'_>, b: &oneup_sync::Base) -> oneup_store::Result<Option<Copy>> {
+fn local_copy(o: &Ops<'_>, dir: LocalId, b: &oneup_sync::Base) -> oneup_store::Result<Option<Copy>> {
     let Some(l) = b.local else { return Ok(None) };
     let Some(row) = o.local_get(l.0)? else { return Ok(None) };
-    if row.kind != LocalKind::File {
+    // A peer's move, or a local rename waiting for the next round, can
+    // leave the old names paired in Synced after they stopped being siblings.
+    if row.kind != LocalKind::File || row.parent_id != Some(dir.0) || !oneup_sync::same_name(&row.name, &b.name) {
         return Ok(None);
     }
     Ok(Some(Copy { sid: b.sid, name: row.name, local: l, size: row.size, mtime: row.mtime }))

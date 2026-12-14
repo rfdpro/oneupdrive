@@ -15,7 +15,7 @@
 
 use anyhow::{Result, bail};
 use oneup_exec::recover::{self, Conflict, Copy, Keep};
-use oneup_store::{ActivityEntry, ActivityOutcome, Ops, Store};
+use oneup_store::{ActivityEntry, ActivityOutcome, LocalKind, LocalRow, Ops, Store};
 use oneup_sync::{LocalId, Op};
 use serde_json::{Value, json};
 
@@ -38,13 +38,104 @@ pub struct Listed {
 /// search of the Local tree's names, as the Files page's search is: for
 /// someone asking, not for anything that runs by itself).
 pub fn list(o: &Ops<'_>) -> oneup_store::Result<Vec<Listed>> {
+    Ok(review(o)?.0)
+}
+
+/// A renamed copy may be waiting for its first upload. It has no Synced
+/// identity to discard or replace, so never serialize it as an answer.
+pub struct Pending {
+    pub path: String,
+    pub copy_path: String,
+    original: LocalRow,
+    copy: LocalRow,
+    folder: oneup_sync::Sid,
+}
+
+impl Pending {
+    pub fn local_id(&self) -> String {
+        format!("{:x}", self.copy.file_id)
+    }
+
+    pub fn to_json(&self) -> Value {
+        let side = |r: &LocalRow| json!({"name": r.name, "size": r.size, "local": format!("{:x}", r.file_id)});
+        json!({
+            "pending": true, "path": self.path, "copy_path": self.copy_path,
+            "original": side(&self.original), "copy": side(&self.copy),
+            "original_ms": filetime_ms(self.original.mtime), "copy_ms": filetime_ms(self.copy.mtime),
+        })
+    }
+}
+
+fn pending(o: &Ops<'_>, copy: LocalRow) -> oneup_store::Result<Option<Pending>> {
+    let Some(name) = recover::conflict_original(&copy.name) else { return Ok(None) };
+    let Some(parent) = copy.parent_id else { return Ok(None) };
+    let siblings = o.local_named(parent, &name)?;
+    let [original] = siblings.as_slice() else { return Ok(None) };
+    if [original, &copy].iter().any(|r| r.kind != LocalKind::File || r.name_lossy || r.skip != oneup_store::Skip::None)
+    {
+        return Ok(None);
+    }
+    let Some(folder) = o.synced_by_local(parent)? else { return Ok(None) };
+    let Some(base) = o.synced_by_local(original.file_id)? else { return Ok(None) };
+    if base.parent != Some(folder.sid) || !oneup_sync::same_name(&base.name, &original.name) {
+        return Ok(None);
+    }
+    let Some(path) = o.local_path_of(original.file_id)? else { return Ok(None) };
+    let Some(copy_path) = o.local_path_of(copy.file_id)? else { return Ok(None) };
+    Ok(Some(Pending {
+        path: slashed(&path),
+        copy_path: slashed(&copy_path),
+        original: original.clone(),
+        copy,
+        folder: folder.sid,
+    }))
+}
+
+/// An indexed lookup for one failure or retry, including records saved
+/// before the window distinguished a blocked conflict upload.
+pub fn pending_at(o: &Ops<'_>, path: &str) -> oneup_store::Result<Option<Pending>> {
+    if !path.contains(" (conflict ") {
+        return Ok(None);
+    }
+    let Some(id) = crate::resolve::local_at(o, path)? else { return Ok(None) };
+    if o.synced_by_local(id.0)?.is_some() {
+        return Ok(None);
+    }
+    let Some(copy) = o.local_get(id.0)? else { return Ok(None) };
+    pending(o, copy)
+}
+
+/// A refusal can leave the folder clean. Ask the planner to revisit it
+/// even if no further filesystem change has occurred.
+pub fn retry(store: &mut Store, path: &str, local: &str) -> Result<()> {
+    let marked = store.write(|o| {
+        let Some(p) = pending_at(o, path)? else { return Ok(false) };
+        if p.local_id() != local {
+            return Ok(false);
+        }
+        o.dirty_mark_synced(&[p.folder])?;
+        Ok(true)
+    })?;
+    if !marked {
+        bail!("The conflict changed. Refresh the list.")
+    }
+    Ok(())
+}
+
+pub fn review(o: &Ops<'_>) -> oneup_store::Result<(Vec<Listed>, Vec<Pending>)> {
+    let mut waiting = Vec::new();
     let mut folders: Vec<oneup_sync::Sid> = Vec::new();
     for row in o.local_find(" (conflict ", MAX * 4)? {
-        if let Some(b) = o.synced_by_local(row.file_id)?
-            && let Some(p) = b.parent
-            && !folders.contains(&p)
+        if let Some(b) = o.synced_by_local(row.file_id)? {
+            if let Some(p) = b.parent
+                && !folders.contains(&p)
+            {
+                folders.push(p);
+            }
+        } else if waiting.len() < MAX
+            && let Some(p) = pending(o, row)?
         {
-            folders.push(p);
+            waiting.push(p);
         }
     }
     let mut out = Vec::new();
@@ -54,12 +145,12 @@ pub fn list(o: &Ops<'_>) -> oneup_store::Result<Vec<Listed>> {
             let copy_path = o.local_path_of(c.copy.local.0)?.unwrap_or_default();
             out.push(Listed { conflict: c, path: slashed(&path), copy_path: slashed(&copy_path) });
             if out.len() >= MAX {
-                return Ok(out);
+                return Ok((out, waiting));
             }
         }
     }
     out.sort_by(|a, b| a.path.cmp(&b.path).then(a.copy_path.cmp(&b.copy_path)));
-    Ok(out)
+    Ok((out, waiting))
 }
 
 fn slashed(p: &str) -> String {
@@ -314,14 +405,13 @@ mod tests {
     use oneup_store::{LocalKind, LocalRow, Skip};
     use oneup_sync::{Base, NodeKind, ROOT};
 
-    #[test]
-    fn a_stale_or_ambiguous_batch_does_not_queue_a_partial_answer() {
+    fn conflict_store() -> Store {
         let mut store = Store::open_in_memory().unwrap();
         store
             .write(|o| {
                 for (sid, name) in [(ROOT, ""), (2, "a.txt"), (3, "a (conflict 1).txt"), (4, "a (conflict 2).txt")] {
                     let root = sid == ROOT;
-                    o.local_put(&LocalRow {
+                    let row = LocalRow {
                         file_id: u128::from(sid),
                         parent_id: (!root).then_some(u128::from(ROOT)),
                         name: name.into(),
@@ -332,7 +422,24 @@ mod tests {
                         attributes: 0,
                         reparse_tag: 0,
                         skip: Skip::None,
-                    })?;
+                    };
+                    if root {
+                        o.local_begin(
+                            &oneup_store::LocalRoot {
+                                path: String::new(),
+                                volume_serial: 1,
+                                root_file_id: row.file_id,
+                                rules: String::new(),
+                                journal: None,
+                                started_at_ms: 1,
+                                finished_at_ms: None,
+                                sync_root_provider: None,
+                            },
+                            &row,
+                        )?;
+                    } else {
+                        o.local_put(&row)?;
+                    }
                     o.synced_put(&Base {
                         sid,
                         parent: (!root).then_some(ROOT),
@@ -350,6 +457,55 @@ mod tests {
             })
             .unwrap();
 
+        store
+    }
+
+    #[test]
+    fn an_unuploaded_copy_can_be_retried_but_never_discarded_as_a_synced_copy() {
+        let mut store = conflict_store();
+        let old = store.read(list).unwrap()[0].conflict.clone();
+        store
+            .write(|o| {
+                o.synced_remove(3)?;
+                o.meta_set(
+                    crate::unsynced::KEY,
+                    r#"{"items":[["/a (conflict 1).txt","special"],["/link.txt","special"]]}"#,
+                )?;
+                o.dirty_clear(o.dirty_last()?)?;
+                Ok(())
+            })
+            .unwrap();
+        let (ready, waiting) = store.read(review).unwrap();
+        assert_eq!((ready.len(), waiting.len()), (1, 1));
+        let p = &waiting[0];
+        assert_eq!(p.path, "/a.txt");
+        assert_eq!(p.copy_path, "/a (conflict 1).txt");
+        let failures = crate::unsynced::for_review(&store).unwrap();
+        assert_eq!(failures.items[0].why, crate::unsynced::Why::ConflictUpload);
+        assert_eq!(failures.items[1].why, crate::unsynced::Why::Special);
+        assert!(from_json(&p.to_json()).is_none());
+        assert!(answer(&mut store, &old, Keep::Original).is_err());
+        assert!(retry(&mut store, &p.copy_path, "4").is_err());
+        assert_eq!(store.read(|o| o.dirty_count()).unwrap(), 0);
+        retry(&mut store, &p.copy_path, "3").unwrap();
+        assert!(store.read(|o| o.dirty_count()).unwrap() > 0);
+        assert!(store.read(read_queue).unwrap().is_empty());
+        store
+            .write(|o| {
+                let mut original = o.local_get(2)?.unwrap();
+                original.name = "other.txt".into();
+                o.local_update(&original)
+            })
+            .unwrap();
+        let (ready, waiting) = store.read(review).unwrap();
+        assert!(ready.is_empty() && waiting.is_empty());
+        assert_eq!(crate::unsynced::for_review(&store).unwrap().items[0].why, crate::unsynced::Why::Special);
+        assert!(retry(&mut store, &p.copy_path, "3").is_err());
+    }
+
+    #[test]
+    fn a_stale_or_ambiguous_batch_does_not_queue_a_partial_answer() {
+        let mut store = conflict_store();
         let listed = store.read(|o| recover::conflicts_in(o, ROOT)).unwrap();
         assert_eq!(listed.len(), 2);
         assert!(answer_batch(&mut store, &listed, Keep::Copy).is_err());

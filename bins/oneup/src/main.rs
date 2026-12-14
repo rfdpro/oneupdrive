@@ -600,6 +600,9 @@ enum Cmd {
         /// Which copy to keep: `original`, `copy` or `both`
         #[arg(long, value_name = "ORIGINAL|COPY|BOTH", requires = "path")]
         keep: Option<String>,
+        /// Retry uploading the named conflict copy
+        #[arg(long, requires = "path", conflicts_with = "keep")]
+        retry: bool,
         #[arg(long)]
         json: bool,
         #[command(flatten)]
@@ -2300,12 +2303,13 @@ async fn run() -> Result<()> {
             };
             rewind(&dir, open_store(&cli, profile.memory_profile)?, ask).await
         }
-        Cmd::Conflicts { path, keep, json, profile } => {
+        Cmd::Conflicts { path, keep, retry, json, profile } => {
             conflicts(
                 &data_dir(&cli)?,
                 open_store(&cli, profile.memory_profile)?,
                 path.as_deref(),
                 keep.as_deref(),
+                *retry,
                 *json,
             )
             .await
@@ -2959,12 +2963,27 @@ async fn conflicts(
     mut store: Store,
     path: Option<&str>,
     keep: Option<&str>,
+    retry: bool,
     json: bool,
 ) -> Result<()> {
     use oneup_app::conflicts as cf;
-    let listed = store.read(cf::list)?;
+    if let (Some(path), true) = (path, retry) {
+        let path = path.replace('\\', "/");
+        let pending = store.read(|o| cf::pending_at(o, &path))?.context("No pending conflict copy at this path.")?;
+        cf::retry(&mut store, &pending.copy_path, &pending.local_id())?;
+        if agent::nudge(dir).await {
+            println!("Retry queued.");
+        } else {
+            println!("Queued for the next sync.");
+        }
+        return Ok(());
+    }
+    let (listed, waiting) = store.read(cf::review)?;
     if let (Some(path), Some(keep)) = (path, keep) {
         let want = format!("/{}", path.replace('\\', "/").trim_matches('/'));
+        if waiting.iter().any(|p| oneup_sync::same_name(&p.copy_path, &want) || oneup_sync::same_name(&p.path, &want)) {
+            bail!("A conflict copy is waiting to upload. Run `oneup conflicts COPY_PATH --retry`.");
+        }
         let c = listed
             .iter()
             .find(|l| oneup_sync::same_name(&l.path, &want) || oneup_sync::same_name(&l.copy_path, &want))
@@ -2983,13 +3002,17 @@ async fn conflicts(
         return Ok(());
     }
     if json {
-        let v: Vec<serde_json::Value> = listed.iter().map(cf::to_json).collect();
+        let v: Vec<serde_json::Value> =
+            waiting.iter().map(|p| p.to_json()).chain(listed.iter().map(cf::to_json)).collect();
         println!("{}", serde_json::Value::Array(v));
         return Ok(());
     }
-    if listed.is_empty() {
+    if listed.is_empty() && waiting.is_empty() {
         println!("No conflicts.");
         return Ok(());
+    }
+    for p in waiting {
+        println!("{}  ({} waiting to upload)", p.path, p.copy_path);
     }
     let when = |ft: i64| oneup_app::rewind::when(cf::filetime_ms(ft));
     for l in &listed {

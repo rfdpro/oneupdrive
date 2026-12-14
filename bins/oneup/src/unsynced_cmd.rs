@@ -23,7 +23,7 @@ pub struct Ask<'a> {
 pub async fn resolve(dir: &Path, mut store: Store, a: Ask<'_>) -> Result<()> {
     let pair = oneup_app::sync::pairing(&store)?;
     let backup = oneup_app::flow::get(&store)? == oneup_app::flow::Flow::Backup;
-    let record = unsynced::load(&store)?;
+    let record = unsynced::for_review(&store)?;
     if !a.all && a.paths.is_empty() {
         bail!("name the items as `oneup unsynced` lists them, or use --all");
     }
@@ -146,7 +146,7 @@ fn show_choices(store: &Store, i: &Item, backup: bool) -> Result<()> {
         if c.total > c.items.len() {
             println!("    and {} more", c.total - c.items.len());
         }
-    } else if choices.is_empty() {
+    } else if choices.is_empty() && i.why != Why::ConflictUpload {
         println!("  Change it in File Explorer or on OneDrive's website.");
     }
     Ok(())

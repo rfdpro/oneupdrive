@@ -30,6 +30,8 @@ pub const MAX: usize = 1_000;
 pub enum Why {
     /// A hard link, or another item Windows can't make a placeholder of.
     Special,
+    /// A refused upload with a local conflict copy beside the synced file.
+    ConflictUpload,
     /// Its name is held by something that isn't synced (a link, say).
     NameTaken,
     /// OneDrive doesn't accept the name.
@@ -50,8 +52,9 @@ pub enum Why {
 }
 
 impl Why {
-    pub const ALL: [Why; 9] = [
+    pub const ALL: [Why; 10] = [
         Why::Special,
+        Why::ConflictUpload,
         Why::NameTaken,
         Why::InvalidName,
         Why::TooLarge,
@@ -90,6 +93,7 @@ impl Why {
     pub fn code(self) -> &'static str {
         match self {
             Why::Special => "special",
+            Why::ConflictUpload => "conflict",
             Why::NameTaken => "name_taken",
             Why::InvalidName => "invalid_name",
             Why::TooLarge => "too_large",
@@ -106,6 +110,7 @@ impl Why {
     pub fn title(self) -> &'static str {
         match self {
             Why::Special => "Special item",
+            Why::ConflictUpload => "Conflict copy",
             Why::NameTaken => "Name taken",
             Why::InvalidName => "Name not allowed",
             Why::TooLarge => "Too large",
@@ -120,6 +125,7 @@ impl Why {
     pub fn label(self) -> &'static str {
         match self {
             Why::Special => "a hard link or other item OneDrive can't hold",
+            Why::ConflictUpload => "waiting for upload. Retry in Recovery > Conflicts",
             Why::NameTaken => "another item that isn't synced has this name; move or rename it",
             Why::InvalidName => "OneDrive doesn't allow this name; rename it",
             Why::TooLarge => "over OneDrive's 250 GB limit",
@@ -170,6 +176,21 @@ pub fn load(store: &Store) -> Result<Record> {
         })
         .collect();
     Ok(Record { items, more: v["more"].as_bool().unwrap_or(false) })
+}
+
+/// Refusals share a stored reason. Resolve their current context on demand
+/// so an existing failure can be reviewed without another failed upload.
+pub fn for_review(store: &Store) -> Result<Record> {
+    let mut r = load(store)?;
+    store.read(|o| {
+        for i in &mut r.items {
+            if i.why == Why::Special && crate::conflicts::pending_at(o, &i.path)?.is_some() {
+                i.why = Why::ConflictUpload;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(r)
 }
 
 fn save(store: &mut Store, r: &Record) -> Result<()> {
@@ -268,11 +289,11 @@ pub fn count(r: &Record) -> Option<oneup_ipc::Unsynced> {
 /// `oneup unsynced`: the record, read from the database (with or without
 /// the agent running).
 pub fn show(store: &Store) -> Result<()> {
-    let r = load(store)?;
+    let r = for_review(store)?;
     if r.items.is_empty() {
         println!("Everything that isn't excluded by your rules syncs.");
     } else {
-        println!("These can't sync until you change them (trying again doesn't help):");
+        println!("Sync failures:");
         for i in &r.items {
             println!("  {}  ({})", i.path, i.why.label());
         }

@@ -104,6 +104,9 @@ pub struct Item {
     pub detail: String,
     /// What to do.
     pub action: String,
+    /// The affected item, relative to this notice's sync root. For a
+    /// conflict this identifies the particular copy, even with several siblings.
+    pub path: Option<String>,
     /// The code an answer takes (`oneup approve`, `keep`, `discard`).
     pub code: Option<String>,
     /// Acknowledges only this completed version-history check.
@@ -121,6 +124,7 @@ impl Item {
             title: title.into(),
             detail: detail.into(),
             action: action.into(),
+            path: None,
             code: None,
             dismiss_code: None,
             data_dir: PathBuf::new(),
@@ -134,6 +138,7 @@ impl Item {
             "title": self.title,
             "detail": self.detail,
             "action": self.action,
+            "path": self.path,
             "code": self.code,
             "dismiss_code": self.dismiss_code,
             "data_dir": self.data_dir,
@@ -240,20 +245,27 @@ pub fn collect_in(f: &Facts, now_ms: i64, loc: &Locale) -> Vec<Item> {
     }
     for folder in &f.paused_folders {
         let shown = folder.trim_matches('/');
-        out.push(Item::new(
-            "paused_folder",
-            t_in!(loc, "Paused folder"),
-            t_in!(loc, "/{folder}: changes there wait.", folder = shown),
-            t_in!(loc, "Resume it on the Files page, or run `oneup resume --folder \"{folder}\"`.", folder = shown),
-        ));
+        out.push(Item {
+            path: Some(shown.to_string()),
+            ..Item::new(
+                "paused_folder",
+                t_in!(loc, "Paused folder"),
+                t_in!(loc, "/{folder}: changes there wait.", folder = shown),
+                t_in!(loc, "Resume it on the Files page, or run `oneup resume --folder \"{folder}\"`.", folder = shown),
+            )
+        });
     }
     for c in &f.conflicts {
-        out.push(Item::new(
-            "conflict",
-            t_in!(loc, "Changed on both sides"),
-            t_in!(loc, "{path}: both versions kept. This PC's is now {copy}.", path = &c.path, copy = &c.copy),
-            t_in!(loc, "Compare the two and delete the one you don't need."),
-        ));
+        let parent = c.path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        out.push(Item {
+            path: Some(format!("{parent}/{}", c.copy)),
+            ..Item::new(
+                "conflict",
+                t_in!(loc, "Changed on both sides"),
+                t_in!(loc, "{path} and {copy} were both kept.", path = &c.path, copy = &c.copy),
+                t_in!(loc, "Review both versions in Recovery > Conflicts."),
+            )
+        });
     }
     for (name, at_ms) in &f.edits_not_found {
         out.push(Item {
@@ -437,12 +449,15 @@ fn from_status(s: &Status, now_ms: i64, loc: &Locale, out: &mut Vec<Item>) {
         ));
     }
     for d in s.databases.iter().filter(|d| d.why != "live") {
-        out.push(Item::new(
-            "waiting_database",
-            t_in!(loc, "Database waiting: {path}", path = d.path.as_str()),
-            d.detail.clone(),
-            t_in!(loc, "Close the program using it, or exclude it on Files > Exclude > Databases."),
-        ));
+        out.push(Item {
+            path: Some(d.path.clone()),
+            ..Item::new(
+                "waiting_database",
+                t_in!(loc, "Database waiting: {path}", path = d.path.as_str()),
+                d.detail.clone(),
+                t_in!(loc, "Close the program using it, or exclude it on Files > Exclude > Databases."),
+            )
+        });
     }
     for d in s.databases.iter().filter(|d| d.why == "live") {
         let detail = if d.format == "outlook" {
@@ -450,7 +465,7 @@ fn from_status(s: &Status, now_ms: i64, loc: &Locale, out: &mut Vec<Item>) {
         } else {
             t_in!(loc, "A virtual disk is written for as long as it's in use, so it syncs only while it isn't.")
         };
-        out.push(Item::new(
+        let mut item = Item::new(
             "live_database",
             t_in!(loc, "Syncs only while closed: {path}", path = d.path.as_str()),
             detail,
@@ -459,7 +474,9 @@ fn from_status(s: &Status, now_ms: i64, loc: &Locale, out: &mut Vec<Item>) {
                 "`oneup databases --exclude \"{path}\"` excludes it; `oneup databases --keep-syncing \"{path}\"` keeps it syncing without this note.",
                 path = d.path.as_str()
             ),
-        ));
+        );
+        item.path = Some(d.path.clone());
+        out.push(item);
     }
     if let Some(o) = &s.prune_offer {
         out.push(Item {
@@ -481,7 +498,7 @@ fn unsynced(u: &Unsynced, loc: &Locale) -> Item {
     Item::new(
         "unsynced",
         t_in!(loc, "Sync failure: {items}", items = crate::tray::unsynced_count(u, loc)),
-        t_in!(loc, "These can't sync until you change them."),
+        t_in!(loc, "Review the items that couldn't sync."),
         t_in!(loc, "See them on the Activity page (Sync failures), or run `oneup unsynced`."),
     )
 }
@@ -1199,6 +1216,7 @@ mod tests {
             json!({
                 "pair": null,
                 "kind": "safety_stop",
+                "path": null,
                 "title": "t",
                 "detail": "d",
                 "action": "a",
@@ -1258,7 +1276,8 @@ folders = [\"Videos\"]
         assert_eq!(all.len(), 1);
         let items = collect(&all[0], crate::control::now_ms());
         assert_eq!(kinds(&items), ["not_running", "unsynced", "paused_folder", "conflict"]);
-        assert!(items[3].detail.starts_with("/docs/a.txt:"), "{}", items[3].detail);
+        assert!(items[3].detail.starts_with("/docs/a.txt "), "{}", items[3].detail);
+        assert_eq!(items[3].to_json()["path"], "/docs/a (1).txt");
         assert!(items.iter().all(|i| i.data_dir == dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
