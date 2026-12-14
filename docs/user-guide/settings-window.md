@@ -52,7 +52,9 @@ Which programs changed and opened files in your synced folder, over the last day
 ## Activity
 Warnings appear above the lists, with space between each notice and the list controls. **Check for an older edit in OneDrive** means an upload finished, but OneUpDrive could not check whether it overlapped another cloud edit. Syncing continues. On OneDrive, right-click the file and select **Version history**; save any older edit you need, then select **Dismiss**. Dismissal is remembered for that incident; a later incident appears again. Active sync waits and safety stops stay visible until resolved.
 
-Expand **Sync notices** at the top of Activity to see what needs attention. For routine retries, the status reads **Catching up** and pending changes sync automatically.
+Expand **Sync notices** at the top of Activity. Select a notice to act on it or open the relevant page. For example, **Sync failures** opens the affected folder's list with the filter cleared. **Changed on both sides** takes you to the matching copy in **Recovery → Conflicts**. You can also use Tab and Enter to select a notice.
+
+For routine retries, the status reads **Catching up** and pending changes sync automatically.
 
 Below, the lists the OneUpDrive icon's menu points to, one tab each. Type in the box to show only the items whose name or folder matches; **Refresh**, beside the page title, reads the list and the notices again (the list also follows syncing by itself). With more than one synced folder, choose which one at the right of the tabs.
 

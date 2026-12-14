@@ -132,11 +132,58 @@ const DRIVER: &str = r##"<script>
     noticeGroup.querySelector("summary").click();
     const notices = noticeGroup.querySelectorAll("#attn-list > .row");
     check("long notification paths stay inside their card", notices[0].querySelector(".label").scrollWidth <= notices[0].querySelector(".label").clientWidth + 1, notices[0].scrollWidth);
-    check("only version-review notices have Dismiss", document.querySelectorAll("#attn button").length === 1, document.querySelectorAll("#attn button").length);
+    check("only version-review notices have Dismiss", document.querySelectorAll("#attn .btn").length === 1 &&
+      notices[0].matches("button") && notices[1].querySelector(".btn").textContent === "Dismiss", noticeGroup.textContent);
     HOST_ANSWERS.dismiss_problem = () => { HOST_ANSWERS.problems = {problems: [HOST_ANSWERS.problems.problems[0]]}; return null; };
-    document.querySelector("#attn button").click(); await sleep(100);
+    document.querySelector("#attn .btn").click(); await sleep(100);
     const dismissal = HOST_CALLS.filter(m => m.op === "dismiss_problem").pop();
     check("Dismiss acknowledges exactly this incident and leaves active waits", dismissal?.args.code === "incident-1" && dismissal.args.data_dir === "C:\\Data" && document.querySelectorAll("#attn-list > .row").length === 1, JSON.stringify(dismissal));
+    const pendingCopy = {path:"/notes.md", copy_path:"/notes (conflict 1).md", pending:true,
+      original:{size:10}, copy:{size:11,local:"fe12"}, original_ms:1000, copy_ms:2000};
+    HOST_ANSWERS.problems = {problems: [
+      {kind:"unsynced", root:"pair:Photos", title:"Sync failure", detail:"Review items."},
+      {kind:"conflict", root:"pair:Photos", path:pendingCopy.copy_path, title:"Changed on both sides", detail:"Both kept."},
+      {kind:"paused", root:"pair:Photos", title:"Paused", detail:"Changes wait."}
+    ]};
+    await loadAttention();
+    document.querySelectorAll("#attn-list button")[2].click(); await sleep(100);
+    const resumedPair = HOST_CALLS.filter(m => m.op === "control").at(-1)?.args;
+    check("Resume acts on the notice's own folder", resumedPair?.root === "pair:Photos" &&
+      resumedPair.call === "resume", JSON.stringify(resumedPair));
+    const normalFailures = HOST_ANSWERS.unsynced;
+    HOST_ANSWERS.unsynced = {items:[{path:pendingCopy.copy_path, kind:"conflict", choices:[], here:true}]};
+    document.querySelector("#ls-filter").value = "old filter";
+    document.querySelector("#attn-list button").click(); await sleep(100);
+    check("failure notice opens the right list and root without stale filters", L.tab === "unsynced" &&
+      document.querySelector("#ls-root").value === "pair:Photos" && !document.querySelector("#ls-filter").value &&
+      HOST_CALLS.filter(m => m.op === "unsynced").at(-1)?.args.root === "pair:Photos", L.tab);
+    check("blocked conflict uploads offer review", document.querySelector("#ls-table tbody button")?.textContent === "Review" &&
+      document.querySelector("#ls-table tbody").textContent.includes("Waiting for upload"), document.querySelector("#ls-table tbody").textContent);
+    HOST_ANSWERS.unsynced = normalFailures;
+    HOST_ANSWERS.conflicts = [...Array.from({length:25}, (_, i) => ({
+      path:"/a"+i, copy_path:"/b"+i, original:{size:1}, copy:{size:2}, original_ms:1000, copy_ms:2000
+    })), pendingCopy];
+    noticeGroup.open = true;
+    document.querySelectorAll("#attn-list button")[1].click(); await sleep(100);
+    const retryCopy = document.querySelector("#cf-table tbody button");
+    check("conflict notice selects the copy on a later page in its own root", retryCopy?.textContent === "Retry" &&
+      document.activeElement === retryCopy && document.querySelector("#cf-root").value === "pair:Photos" &&
+      HOST_CALLS.filter(m => m.op === "conflicts").at(-1)?.args.root === "pair:Photos", at());
+    retryCopy.click(); await sleep(100);
+    const retried = HOST_CALLS.filter(m => m.op === "conflict_retry").at(-1)?.args;
+    check("retry identifies the local copy", retried?.local === "fe12" && retried.path === pendingCopy.copy_path &&
+      retried.root === "pair:Photos", JSON.stringify(retried));
+    const previousConfirm = window.confirm;
+    window.confirm = () => true;
+    document.querySelector("#cf-batch button").click(); await sleep(100);
+    window.confirm = previousConfirm;
+    const reviewed = HOST_CALLS.filter(m => m.op === "conflict_keep_batch").at(-1)?.args;
+    check("bulk answers exclude pending uploads", reviewed?.root === "pair:Photos" && reviewed.conflicts.length === 25 &&
+      !reviewed.conflicts.some(c => c.pending), JSON.stringify(reviewed));
+    HOST_ANSWERS.conflicts = [];
+    openConflicts("main"); await sleep(100);
+    selectRecovery("kept");
+    viewRecoveryActivity();
     HOST_ANSWERS.problems = {problems: []};
     document.querySelector("#ls-refresh").click(); await sleep(100);
     check("Activity Refresh also refreshes notifications", document.querySelector("#attn").hidden, document.querySelector("#attn").textContent);

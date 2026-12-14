@@ -119,7 +119,7 @@ pub fn choices(why: Why, backup: bool) -> &'static [Choice] {
         Why::TooLarge | Why::Special | Why::NameTaken => &[Choice::Exclude],
         // A backup can't do what it waits for, and a folder still holding
         // items needs a look at them first (`inside`).
-        Why::OneWay | Why::NotEmpty => &[],
+        Why::OneWay | Why::NotEmpty | Why::ConflictUpload => &[],
     }
 }
 

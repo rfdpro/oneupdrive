@@ -7153,6 +7153,61 @@ async fn everyday_answering_a_conflict_keeps_one_copy_and_the_other_recoverably(
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_demand_conflict_copy_uploads_after_another_pc_saves() {
+    let cloud = Fake::new();
+    let mut peer = Sync::new("conflict-peer", cloud.clone());
+    write(&peer.p("notes.md"), b"start");
+    peer.settle().await;
+    let (_od, mut here) = on_demand_sync("conflict-here", &cloud);
+    here.quiesce().await;
+    assert_eq!(app_read(&here.p("notes.md")).as_deref(), Some(&b"start"[..]));
+    app_append(&here.p("notes.md"), "mine");
+    write(&peer.p("notes.md"), b"peer edit");
+    peer.settle().await;
+    here.quiesce().await;
+    let files = cloud.tree();
+    assert_eq!(files["/notes.md"].as_deref(), Some(&b"peer edit"[..]));
+    assert_eq!(files["/notes (conflict 1).md"].as_deref(), Some(&b"startmine\r\n"[..]));
+    peer.settle().await;
+    assert_eq!(local_tree(&peer.dir.0), files);
+}
+
+#[tokio::test]
+async fn two_pcs_choosing_the_same_conflict_name_converge_on_sibling_copies() {
+    let cloud = Fake::new();
+    let mut a = Sync::new("conflict-first", cloud.clone());
+    let mut b = Sync::new("conflict-second", cloud.clone());
+    write(&a.p("notes.md"), b"start");
+    a.settle().await;
+    b.settle().await;
+    write(&a.p("notes.md"), b"first edit");
+    write(&b.p("notes.md"), b"second edit");
+    cloud.edit("notes.md", b"web edit");
+    for pc in [&mut a, &mut b] {
+        // Stop after the rename, before either PC can upload its copy.
+        for _ in 0..5 {
+            if pc.round().await.done.iter().any(|op| matches!(op, Op::ConflictCopy { .. })) {
+                break;
+            }
+        }
+        assert!(pc.p("notes (conflict 1).md").exists());
+    }
+    a.settle().await;
+    b.settle().await;
+    a.settle().await;
+    let files = cloud.tree();
+    assert_eq!(files["/notes.md"].as_deref(), Some(&b"web edit"[..]));
+    assert_eq!(files["/notes (conflict 1).md"].as_deref(), Some(&b"first edit"[..]));
+    assert_eq!(files["/notes (conflict 2).md"].as_deref(), Some(&b"second edit"[..]));
+    for pc in [&a, &b] {
+        assert_eq!(local_tree(&pc.dir.0), files);
+        let pairs = pc.obs.store().read(|o| oneup_exec::recover::conflicts_in(o, oneup_sync::ROOT)).unwrap();
+        assert_eq!(pairs.len(), 2);
+        assert!(pairs.iter().all(|c| c.original.name == "notes.md"));
+    }
+}
+
 #[tokio::test]
 async fn everyday_a_large_rewind_takes_one_approval() {
     // More than the breakers allow: approving the rewind approves this PC

@@ -24,7 +24,7 @@ mod pending;
 mod resolve;
 pub mod rewind;
 
-pub use merge::{conflict_candidate, conflict_name};
+pub use merge::{conflict_candidate, conflict_name, conflict_original};
 pub use model::{
     Base, Hash, LocalId, LocalNode, NodeKind, ROOT, RemoteId, RemoteNode, STAMP_UNKNOWN, Seen, Sid, Trees, fold,
     fold_char, same_name, strip_folded_prefix,

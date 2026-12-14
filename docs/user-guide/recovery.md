@@ -48,15 +48,19 @@ oneup rewind --set-history-days 60                         # keep more history (
 When the content guard stops because edited files suddenly don't look like what they are, the stop's list (Activity page, **Safety stops**) has **Rewind**. It previews a rewind of the folder those files are in, to just before them: the scrambled files are set aside and OneDrive's good copies come back. From a terminal: `oneup rewind --before-stop CODE` (add `--start` to do it). Disconnect the PC from the network first if you think something on it is still scrambling files.
 
 ## Conflicts
-When a file changed on both your PC and in OneDrive, you get both: the OneDrive version under the file's name and yours as `name (conflict 1).ext` beside it. The **Conflicts** list shows each pair side by side, with each copy's size, when it was saved and which is newer.
+When a file changed on both your PC and in OneDrive, OneDrive's version keeps the file's name. Your PC keeps its edit beside it as `name (conflict 1).ext`. If two PCs choose the same copy name for different edits, the next copy gets another number. Compare the files before choosing one, especially if the PCs have different clocks.
+
+**Recovery → Conflicts** shows both files with their sizes and save times. Choose the folder or vault if you sync more than one. A copy marked **Waiting for upload** may exist only on this PC. Select **Show** to find it in Files or **Retry** to ask OneUpDrive to check the folder again. If the upload failed, **Activity → Sync failures → Review** also opens this pair. Keep both files in place until the copy syncs.
+
+Once both files have synced, you can choose which to keep.
 
 * **Keep original** keeps the file under its name. The conflict copy goes to kept copies on this PC and to OneDrive's recycle bin.
 * **Keep copy** keeps the conflict copy, renamed to the file's name. The other goes the same way.
 * **Keep both** changes nothing.
 
-**Conflicts** and **Kept on this PC** show 25 entries per page. Use **Previous** and **Next** to move through them. The buttons at the top of Conflicts apply to all listed conflicts across every page. If several copies compete for the same original, choose which copy to keep individually. **Keep both for all** leaves both versions in place.
+**Conflicts** and **Kept on this PC** show 25 entries per page. Use **Previous** and **Next** to move through them. The buttons at the top of Conflicts apply to synced pairs across every page. They skip copies waiting to upload. If several copies compete for the same original, choose which copy to keep individually. **Keep both for all** leaves both versions in place.
 
-From a terminal: `oneup conflicts` lists them; `oneup conflicts /docs/report.docx --keep copy` keeps one. If either copy changes before OneUpDrive gets to it, nothing is done and the activity log says so.
+In a terminal, `oneup conflicts` lists the pairs. Use `oneup conflicts "/docs/report (conflict 1).docx" --retry` to retry a pending upload. Use `oneup conflicts /docs/report.docx --keep copy` to keep the conflict copy once both files sync. If either copy changes before OneUpDrive gets to it, the activity log records the skipped decision.
 
 ## Kept on this PC
 Files sync removed from or replaced on your PC, kept in `.oneup\versions`. **Restore** puts one back where it was (never over anything: a taken name gets ` (restored 1)`). The same as `oneup versions` and `oneup restore`; see [Getting a file back](syncing.md#getting-a-file-back).

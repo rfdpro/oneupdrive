@@ -1311,6 +1311,33 @@
             align-items: flex-start;
         }
 
+        #attn button.row {
+            width: 100%;
+            border: 0;
+            color: inherit;
+            background: transparent;
+            font: inherit;
+            text-align: left;
+            cursor: pointer;
+        }
+
+        #attn .row+button.row {
+            border-top: 1px solid var(--line);
+        }
+
+        #attn button.row:hover, #cf-table tr:focus-within {
+            background: var(--hover);
+        }
+
+        #attn button.row:focus-visible {
+            outline-offset: -3px;
+        }
+
+        #attn .destination {
+            color: var(--accent);
+            flex-shrink: 0;
+        }
+
         #attn .label {
             overflow-wrap: anywhere;
         }
@@ -3759,6 +3786,7 @@
                 </div>
             </div>
             <div id="rc-panel-conflicts" role="tabpanel" aria-labelledby="rc-tab-conflicts" tabindex="0" hidden>
+                <select id="cf-root" aria-label="Folder" hidden></select>
                 <div class="card" id="cf-card">
                     <p class="say" id="cf-sum" role="status">Looking…</p>
                     <div class="row actions" id="cf-batch" aria-label="Resolve all listed conflicts" role="group" hidden></div>
@@ -5066,6 +5094,87 @@
         }), e.target.checked ? tr("Starts with Windows") : tr("Won't start with Windows")).catch(() => e.target.checked = !e.target.checked);
 
         // Needs attention: one row per item of `oneup problems`.
+        function noticeAction(p) {
+            const root = p.root || "main";
+            const page = (label, name) => [label, () => {
+                show(name);
+                $("nav [data-page=" + name + "]")?.focus();
+            }];
+            const list = (label, tab) => [label, () => {
+                clearTimeout(filterTimer);
+                L.root = root;
+                $("#ls-root").value = root;
+                $("#ls-filter").value = $("#ls-outcome").value = "";
+                show(tab);
+                $('#ls-tabs [data-tab="' + L.tab + '"]').focus();
+            }];
+            const files = [tr("Files"), () => {
+                F.want = {root, rel: (p.path || "").replace(/^\/+/, "")};
+                show("files");
+                $('nav [data-page="files"]').focus();
+            }];
+            const direct = (label, op, args = {}) => [label, async e => {
+                const button = e.currentTarget;
+                button.disabled = true;
+                try {
+                    await run(call(op, {root, ...args}));
+                    await loadAttention();
+                } catch {
+                    // run has shown the error. Keep the action available.
+                } finally {
+                    button.disabled = false;
+                }
+            }, true];
+            switch (p.kind) {
+                case "unsynced": return list(tr("Sync failures"), "unsynced");
+                case "safety_stop": return list(tr("Safety stops"), "stops");
+                case "excluded_in_onedrive": return list(tr("Excluded in OneDrive"), "excluded");
+                case "conflict": case "more_conflicts": case "conflicts_not_checked":
+                    return [tr("Conflicts"), () => openConflicts(root, p.path)];
+                case "paused": return direct(tr("Resume"), "control", {call: "resume"});
+                case "working_offline": return direct(tr("Go online"), "control", {call: "offline", on: false});
+                case "stopped": case "not_running":
+                    return root.startsWith("vault:") ? files : direct(tr("Start"), "start");
+                case "setup": return page(tr("Set up"), "setup");
+                case "signed_out": case "signin": case "cloud-full": return page(tr("Accounts"), "accounts");
+                case "data_budget": case "waiting_network": case "auto_paused": case "offline":
+                    return page(tr("Network"), "network");
+                case "version_store": return page(tr("Safety"), "safety");
+                case "folder": case "paused_folder": case "live_database": case "waiting_database":
+                case "disk-full": return files;
+                case "stop_note": case "records": return direct(tr("Open"), "open", {what: "data"});
+                case "unreachable": return direct(tr("Open log"), "open", {what: "log"});
+                case "onedrive": case "other": return direct(tr("Retry"), "control", {call: "sync_now"});
+                default: return list(tr("Recent"), "activity");
+            }
+        }
+
+        function noticeRow(p) {
+            const [label, onclick, direct] = noticeAction(p);
+            const title = el("span", {className: "label"},
+                el("b", {textContent: (p.pair ? p.pair + ": " : "") + p.title}),
+                el("small", {textContent: p.detail}));
+            if (!p.dismiss_code) {
+                // Some fixes require another program or a decision outside this page.
+                if (["version_store", "waiting_database", "stop_note", "records", "unreachable", "other", "folder", "disk-full", "cloud-full"].includes(p.kind)) {
+                    title.append(el("small", {className: "note", textContent: p.action}));
+                }
+                return el("button", {type: "button", className: "row", onclick},
+                    title, el("span", {className: "destination", textContent: direct ? label : label + " ›"}));
+            }
+            title.append(el("small", {className: "note", textContent: p.action}));
+            return el("div", {className: "row"}, title, smallBtn(tr("Dismiss"), async e => {
+                const button = e.currentTarget;
+                button.disabled = true;
+                try {
+                    await run(call("dismiss_problem", {data_dir: p.data_dir, code: p.dismiss_code}));
+                    await loadAttention();
+                } catch {
+                    button.disabled = false;
+                }
+            }));
+        }
+
         let attentionSeq = 0;
         async function loadAttention() {
             const seq = ++attentionSeq;
@@ -5076,28 +5185,7 @@
                 $("#attn-summary").textContent = tr("{n, plural, one {# sync notice} other {# sync notices}}", {
                     n: r.problems.length
                 });
-                $("#attn-list").replaceChildren(...r.problems.map(p => el("div", {
-                    className: "row"
-                }, el("div", {
-                    className: "label"
-                }, el("b", {
-                    textContent: (p.pair ? p.pair + ": " : "") + p.title
-                }), el("small", {
-                    textContent: p.detail,
-                    style: "overflow-wrap:anywhere"
-                }), el("p", {
-                    className: "note",
-                    textContent: p.action
-                })), p.dismiss_code ? smallBtn(tr("Dismiss"), async e => {
-                    const button = e.currentTarget;
-                    button.disabled = true;
-                    try {
-                        await run(call("dismiss_problem", {data_dir: p.data_dir, code: p.dismiss_code}));
-                        await loadAttention();
-                    } catch {
-                        button.disabled = false;
-                    }
-                }) : null)));
+                $("#attn-list").replaceChildren(...r.problems.map(noticeRow));
                 box.hidden = !r.problems.length;
                 if (box.hidden) box.open = false;
             } catch {
@@ -6532,6 +6620,31 @@
         let conflictPage = 0;
         let conflictSeq = 0;
         let resolvingConflicts = false;
+        let conflictRoot = "main";
+        let conflictTarget = null;
+
+        function openConflicts(root, copyPath) {
+            conflictRoot = root;
+            conflictTarget = copyPath;
+            conflictPage = 0;
+            show("recovery", "conflicts");
+            $("#rc-tab-conflicts").focus();
+        }
+        $("#cf-root").onchange = e => openConflicts(e.target.value);
+
+        async function retryConflict(button, root, c) {
+            button.disabled = true;
+            try {
+                await run(call("conflict_retry", {root, path: c.copy_path, local: c.copy.local}), tr("Retry queued."));
+                setTimeout(() => {
+                    if (conflictRoot === root && recoveryTab === "conflicts") loadConflicts();
+                }, 2000);
+            } catch {
+                // run has shown the error. Both copies stay available for review.
+            } finally {
+                button.disabled = false;
+            }
+        }
 
         function recoveryPager(page, length, showPage) {
             const pages = Math.ceil(length / RECOVERY_PAGE);
@@ -6559,16 +6672,25 @@
 
         async function loadConflicts() {
             const seq = ++conflictSeq;
+            const root = conflictRoot;
+            const target = conflictTarget;
+            conflictTarget = null;
             const sum = $("#cf-sum");
             const table = $("#cf-table");
             const batch = $("#cf-batch");
             const pager = $("#cf-pages");
             try {
-                const list = await call("conflicts");
+                const [list] = await Promise.all([call("conflicts", {root}), loadRoots()]);
                 if (seq !== conflictSeq) return;
+                const pick = $("#cf-root");
+                pick.replaceChildren(...Array.from($("#ls-root").options, opt => opt.cloneNode(true)));
+                pick.value = root;
+                pick.hidden = pick.options.length < 2;
+                const ready = list.filter(c => !c.pending);
                 sum.textContent = tr("No conflicts.");
                 sum.hidden = !!list.length;
-                table.hidden = batch.hidden = !list.length;
+                table.hidden = !list.length;
+                batch.hidden = !ready.length;
                 const side = (x, ms) => tr("{size}, saved {when}", { size: size(x.size), when: when(ms) });
                 const compact = (label, details, isNewer) => compactDetail(isNewer ?
                     tr("{copy} ({details}, newer)", { copy: label, details }) : tr("{copy} ({details})", { copy: label, details }));
@@ -6587,13 +6709,22 @@
                         const originalNewer = c.newer === "original";
                         const copyNewer = c.newer === "copy";
                         path.append(compact(tr("Original"), original, originalNewer), compact(tr("Conflict copy"), copy, copyNewer));
+                        const actions = c.pending ? [
+                            el("small", { textContent: tr("Waiting for upload") }),
+                            button(tr("Retry"), tr("Retry uploading {path}", {path: c.copy_path}), e => retryConflict(e.currentTarget, root, c)),
+                            button(tr("Show"), tr("Show {path}", {path: c.copy_path}), () => {
+                                F.want = {root, rel: c.copy_path.slice(1)};
+                                show("files");
+                            })
+                        ] : [
+                            button(tr("Keep original"), tr("Keep the original of {path}", { path: c.path }), () => keepConflict(root, c, "original")),
+                            button(tr("Keep copy"), tr("Keep the conflict copy of {path}", { path: c.path }), () => keepConflict(root, c, "copy")),
+                            button(tr("Keep both"), tr("Keep both copies of {path}", { path: c.path }), () => keepConflict(root, c, "both"))
+                        ];
                         return el("tr", {}, path,
                             cell(original, originalNewer ? tr("Newer") : null, "rc-wide"),
                             cell(copy, copyNewer ? tr("Newer") : null, "rc-wide"),
-                            el("td", {}, el("div", { className: "actions" },
-                            button(tr("Keep original"), tr("Keep the original of {path}", { path: c.path }), () => keepConflict(c, "original")),
-                            button(tr("Keep copy"), tr("Keep the conflict copy of {path}", { path: c.path }), () => keepConflict(c, "copy")),
-                            button(tr("Keep both"), tr("Keep both copies of {path}", { path: c.path }), () => keepConflict(c, "both")))));
+                            el("td", {}, el("div", { className: "actions" }, ...actions)));
                     }));
                     pager.replaceChildren();
                     const controls = recoveryPager(conflictPage, list.length, renderPage);
@@ -6601,10 +6732,22 @@
                     focusRecoveryPager(pager, focus);
                 }
                 batch.replaceChildren(
-                    smallBtn(tr("Keep all originals"), () => keepConflict(null, "original", list)),
-                    smallBtn(tr("Keep all conflict copies"), () => keepConflict(null, "copy", list)),
-                    smallBtn(tr("Keep both for all"), () => keepConflict(null, "both", list)));
+                    smallBtn(tr("Keep all originals"), () => keepConflict(root, null, "original", ready)),
+                    smallBtn(tr("Keep all conflict copies"), () => keepConflict(root, null, "copy", ready)),
+                    smallBtn(tr("Keep both for all"), () => keepConflict(root, null, "both", ready)));
+                const index = target ? list.findIndex(c => c.copy_path === target) : -1;
+                if (index >= 0) conflictPage = Math.floor(index / RECOVERY_PAGE);
                 renderPage(conflictPage);
+                if (target && recoveryTab === "conflicts" && $("#recovery").classList.contains("on")) {
+                    if (index >= 0) $("tbody", table).rows[index % RECOVERY_PAGE].querySelector("button").focus();
+                    else {
+                        sum.hidden = false;
+                        sum.replaceChildren(tr("This pair is no longer listed."), " ", smallBtn(tr("Show"), () => {
+                            F.want = {root, rel: target.replace(/^\/+/, "")};
+                            show("files");
+                        }));
+                    }
+                }
             } catch (e) {
                 if (seq !== conflictSeq) return;
                 sum.textContent = e.message;
@@ -6614,7 +6757,7 @@
             }
         }
 
-        async function keepConflict(c, which, list) {
+        async function keepConflict(root, c, which, list) {
             if (resolvingConflicts) return;
             if (which === "both") {
                 toast(tr("Both copies stay."));
@@ -6632,8 +6775,8 @@
             const source = document.activeElement;
             source.setAttribute("aria-disabled", "true");
             try {
-                await run(c ? call("conflict_keep", { conflict: c, keep: which }) :
-                    call("conflict_keep_batch", { conflicts: list, keep: which }));
+                await run(c ? call("conflict_keep", { root, conflict: c, keep: which }) :
+                    call("conflict_keep_batch", { root, conflicts: list, keep: which }));
                 recoveryNotice(tr("Conflict decision queued."));
                 setTimeout(loadConflicts, 2000);
             } catch {
@@ -6746,7 +6889,7 @@
 
         // ---- sync failures: what can be done about each (`oneup unsynced
         // resolve`, which the agent carries out in its next round)
-        const KINDS = ["gone_here", "gone_there", "not_empty", "name_clash", "invalid_name", "name_taken", "too_large", "special", "one_way"];
+        const KINDS = ["conflict", "gone_here", "gone_there", "not_empty", "name_clash", "invalid_name", "name_taken", "too_large", "special", "one_way"];
         // Where a deletion goes.
         const DELETED_TO = {
             "delete-in-onedrive": tr("To OneDrive's recycle bin."),
@@ -6778,6 +6921,12 @@
         const NESTS = ["gone_here", "gone_there"];
 
         function renderUnsynced(r, has) {
+            for (const i of r.items) {
+                if (i.kind === "conflict") {
+                    i.why = tr("Conflict copy");
+                    i.detail = tr("Waiting for upload");
+                }
+            }
             const shown = r.items.filter(i => has(i.path, i.why));
             const rows = [];
             for (const kind of KINDS) {
@@ -6833,6 +6982,7 @@
                 })
             }));
             else if (!under) {
+                if (i.kind === "conflict") act.append(smallBtn(tr("Review"), () => openConflicts(L.root, i.path)));
                 for (const c of i.choices) act.append(smallBtn(c.label, () => resolveAsk(c, [i], false), c.deletes ? "danger" : ""));
                 if (i.kind === "not_empty") act.append(smallBtn(tr("Contents"), e => toggleInside(e.target.closest("tr"), i)));
             }

@@ -4010,7 +4010,7 @@ pub(crate) fn skip_label(s: Skip) -> &'static str {
         Skip::NameTaken => "name taken; retried when it changes",
         Skip::NotEmpty => "folder not empty (may hold excluded items)",
         Skip::ContentMismatch => "content didn't match; retrying",
-        Skip::Refused => "special item or invalid name; retried when it changes",
+        Skip::Refused => "couldn't verify the item or its name. Retried when it changes",
         Skip::CloudFull => "OneDrive is full; sent once there's room",
         Skip::Database => "waiting for a consistent database",
     }
